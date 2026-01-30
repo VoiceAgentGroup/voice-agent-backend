@@ -1,0 +1,66 @@
+{
+    "service_config": {
+        "turn_detection_enabled": true,
+        "turn_detection": {
+            "api_url": "http://localhost:30002/v1/chat/completions",
+            "model": "qwen3-1.7b",
+            "extra_body": {
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            }
+        }
+    },
+    "asr": {
+        "type": "FireRedASR",
+        "params": {
+            "base_url": "http://localhost:8000",
+            "model": "s",
+            "api_key": "n",
+            "language": "zh",
+            "request_timeout": 30.0
+        }
+    },
+    "llm_agent": {
+        "type": "BedrockAgent",
+        "params": {
+            "model": {
+                "model_id": "jp.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                "region_name": "ap-northeast-1",
+                "max_tokens": 512,
+                "temperature": 0.5,
+                "anthropic_version": "bedrock-2023-05-31"
+            },
+            "voice_names": [
+                "Simo",
+                "姚明",
+                "奶龙"
+            ]
+        }
+    },
+    "tts": {
+        "type": "IndexTTS",
+        "params": {
+            "port": 6006,
+            "voices": [
+                {
+                    "name": "yliu",
+                    "path": "/app/audio_prompts/yliu.wav"
+                },
+                {
+                    "name": "xjzhao",
+                    "path": "/app/audio_prompts/xjzhao.wav"
+                }
+            ]
+        }
+    },
+    "_comment_embeddings": "For RAG/document retrieval (upload docs via /api/upload)",
+    "embeddings": {
+        "type": "OpenAIEmbeddings",
+        "params": {
+            "api_key": "sk-5e0a7682be5e4835835e0c3e9e597095",
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "model": "text-embedding-v3"
+        }
+    }
+}

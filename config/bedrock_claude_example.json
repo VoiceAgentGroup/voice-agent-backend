@@ -1,0 +1,27 @@
+{
+  "_comment": "Example configuration using AWS Bedrock Claude model",
+  "asr": {
+    "type": "DummyASR",
+    "params": {}
+  },
+  "llm_agent": {
+    "type": "BedrockAgent",
+    "params": {
+      "model": {
+        "model_id": "anthropic.claude-3-haiku-20240307-v1:0",
+        "region_name": "us-east-1",
+        "max_tokens": 512,
+        "temperature": 0.5,
+        "anthropic_version": "bedrock-2023-05-31"
+      },
+      "voice_names": [
+        "Man",
+        "Woman"
+      ]
+    }
+  },
+  "tts": {
+    "type": "DummyTTS",
+    "params": {}
+  }
+}

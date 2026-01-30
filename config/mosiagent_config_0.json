@@ -1,0 +1,36 @@
+{
+    "service_config": {
+        "turn_detection_enabled": true,
+        "turn_detection": {
+            "api_url": "http://localhost:30002/v1/chat/completions",
+            "model": "qwen3-1.7b",
+            "extra_body": {
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            }
+        }
+    },
+    "asr": {
+        "type": "Qwen3ASRFlashRealtime",
+        "params": {
+            "api_key": "sk-c5324b6fdfda4713873e6a8bc7854341"
+        }
+    },
+    "llm_agent": {
+        "type": "DefaultAgent",
+        "params": {
+            "model": {
+                "api_key": "sk-c5324b6fdfda4713873e6a8bc7854341",
+                "model": "qwen2.5-3b-instruct",
+                "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1"
+            }
+        }
+    },
+    "tts": {
+        "type": "CosyVoice",
+        "params": {
+            "api_key": "sk-c5324b6fdfda4713873e6a8bc7854341"
+        }
+    }
+}
