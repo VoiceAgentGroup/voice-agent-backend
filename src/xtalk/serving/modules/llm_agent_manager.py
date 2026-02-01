@@ -3,7 +3,7 @@ import asyncio
 import json
 import re
 from typing import Any, Optional
-from langchain_core.messages import ToolCall
+from langchain_core.messages import ToolCall, AIMessage, HumanMessage
 from ...log_utils import logger
 from ..event_bus import EventBus
 from ..events import (
@@ -255,6 +255,31 @@ class LLMAgentManager(Manager):
                 if not chunk_text:
                     continue
                 accumulated_text += chunk_text
+                
+                # Check if response is <ignore> (complete or partial) - if so, skip TTS and remove turn from history
+                accumulated_stripped = accumulated_text.strip()
+                is_ignore = (
+                    accumulated_stripped == "<ignore>" or 
+                    accumulated_stripped.lower() == "<ignore>" or
+                    accumulated_stripped.startswith("<ignore") and len(accumulated_stripped) <= len("<ignore>")
+                )
+                if is_ignore:
+                    print(f"DEBUG: LLMAgentManager detected <ignore> response (complete or partial: '{accumulated_stripped}'), skipping TTS and removing turn from history", flush=True)
+                    # Remove the last user message and AI response from agent's session history
+                    agent = self.llm_agent
+                    if agent and hasattr(agent, "session_history"):
+                        history = agent.session_history
+                        # Remove AI message (should be last)
+                        if history and isinstance(history[-1], AIMessage):
+                            history.pop()
+                        # Remove user message (should be last now)
+                        if history and isinstance(history[-1], HumanMessage):
+                            history.pop()
+                        print(f"DEBUG: Removed turn from agent history, length: {len(history)}", flush=True)
+                    # Don't trigger TTS and exit early
+                    stop_reason = "llm_ignored"
+                    break
+                
                 await self._publish_llm_response_update(accumulated_text)
 
                 if not text_for_tts_started:

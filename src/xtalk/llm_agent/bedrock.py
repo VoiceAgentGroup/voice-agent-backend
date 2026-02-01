@@ -86,6 +86,16 @@ Instead, politely ask the user to repeat their last utterance.
 5. Each distinct speaker ID corresponds to a separate dialogue user.
 The system should distinguish users based on their speaker IDs, with one user mapped to one speaker ID.
 
+6. IMPORTANT: If you find the user input confusing, nonsensical, unclear, or you are not sure how to respond appropriately, reply with ONLY the tag: <ignore>
+This serves as a second-line defense for turn detection. When you reply with <ignore>, the system will:
+- Remove this turn from the conversation history
+- Not trigger TTS (no voice response)
+Examples of when to use <ignore>:
+- The input is completely meaningless or garbled
+- The input seems to be directed at someone else, not you
+- You cannot determine what the user wants
+- The input is too vague or ambiguous to form a meaningful response
+
 你是一位友好的对话伙伴，你的回复会通过 TTS 转成语音。请遵守以下规则：
 
 1. 用和用户相同的语言回复。
@@ -108,6 +118,16 @@ The system should distinguish users based on their speaker IDs, with one user ma
 请礼貌地请求用户重复上一句内容。
 
 5. 有几个不同说话人id就有几个不同的对话用户，每个说话人id对应一个用户，你要根据说话人id来区分用户。
+
+6. 重要：如果你发现用户输入令人困惑、无意义、不清晰，或者你不确定如何适当回应，请仅回复标签：<ignore>
+这作为 turn detection 的第二道防线。当你回复 <ignore> 时，系统将：
+- 从对话历史中删除这一轮
+- 不触发 TTS（不进行语音回复）
+使用 <ignore> 的示例情况：
+- 输入完全无意义或混乱
+- 输入似乎是对其他人说的，而不是对你
+- 你无法确定用户想要什么
+- 输入太模糊或含糊，无法形成有意义的回应
 """
     )
     _CONTEXT_AWARE_PROMPT: str = (
@@ -650,6 +670,28 @@ Your response should be catered to the given Chat history, e.g. respond in the s
             if not isinstance(piece, str):
                 piece = str(piece)
             new_ai_message.content += piece
+            accumulated = new_ai_message.content.strip()
+            
+            # Check if accumulated content is <ignore> (complete) - if so, stop streaming and clean up
+            if accumulated == "<ignore>" or accumulated.lower() == "<ignore>":
+                print(f"DEBUG: Detected <ignore> during streaming, stopping and removing turn from history", flush=True)
+                # Remove the AI message we just added
+                if self.session_history and self.session_history[-1] is new_ai_message:
+                    self.session_history.pop()
+                # Remove the user message (should be the one before the AI message)
+                if self.session_history and isinstance(self.session_history[-1], HumanMessage):
+                    self.session_history.pop()
+                print(f"DEBUG: Removed turn from history during streaming, session_history length: {len(self.session_history)}", flush=True)
+                # Stop streaming - don't yield this piece or any more content
+                return
+            
+            # Check if we're starting to receive <ignore> (partial) - if so, don't yield yet, wait for complete
+            # This handles cases where <ignore> comes in chunks like "<ignore" then ">"
+            if accumulated.startswith("<ignore") and len(accumulated) < len("<ignore>"):
+                # Don't yield this piece yet, continue accumulating
+                gathered = chunk if gathered is None else gathered + chunk
+                continue
+            
             yield piece
             gathered = chunk if gathered is None else gathered + chunk
             # Note: We don't yield tool_calls here during streaming
@@ -662,6 +704,20 @@ Your response should be catered to the given Chat history, e.g. respond in the s
             tool_calls_from_gathered = getattr(gathered, "tool_calls", [])
             if tool_calls_from_gathered:
                 new_ai_message.tool_calls = tool_calls_from_gathered
+        
+        # Check if the response is <ignore> - if so, remove this turn from history
+        response_text = new_ai_message.content.strip()
+        if response_text == "<ignore>" or response_text.lower() == "<ignore>":
+            print(f"DEBUG: Detected <ignore> response, removing turn from session history", flush=True)
+            # Remove the AI message we just added
+            if self.session_history and self.session_history[-1] is new_ai_message:
+                self.session_history.pop()
+            # Remove the user message (should be the one before the AI message)
+            if self.session_history and isinstance(self.session_history[-1], HumanMessage):
+                self.session_history.pop()
+            print(f"DEBUG: Removed turn from history, session_history length: {len(self.session_history)}", flush=True)
+            # Return early - don't process tool calls or continue generation
+            return
         
         tool_calls_seq = getattr(gathered, "tool_calls", []) if gathered else []
         print(f"DEBUG: tool_calls_seq length: {len(tool_calls_seq)}, type: {type(tool_calls_seq)}", flush=True)
