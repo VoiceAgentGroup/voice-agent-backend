@@ -87,3 +87,11 @@ try:
     __all__.append("FireRedASR")
 except:
     pass
+
+# Qwen3 ASR (remote, vLLM-served)
+try:
+    from .qwen3_asr import Qwen3ASR as Qwen3ASR
+
+    __all__.append("Qwen3ASR")
+except:
+    pass
