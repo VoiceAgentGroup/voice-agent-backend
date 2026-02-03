@@ -318,7 +318,9 @@ class LLMAgentManager(Manager):
                 await self.event_bus.publish(
                     TurnTTSFlushRequested(session_id=self.session_id)
                 )
-                await self._publish_llm_response_finish(accumulated_text)
+            
+            # Always publish LLMAgentResponseFinish, even if ignored, so logger can record it
+            await self._publish_llm_response_finish(accumulated_text)
             await iterator.aclose()
 
     async def _publish_llm_response_update(self, text: str) -> None:

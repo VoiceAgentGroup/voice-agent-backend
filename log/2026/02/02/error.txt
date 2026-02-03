@@ -1,0 +1,90 @@
+[2026-02-02 13:19:50] asr_consumer_error (ASRManager)
+Session: 2aea5df3-7682-4349-9462-b391c02bc61c
+Message: Qwen3ASR async transcription failed: Client error '404 Not Found' for url 'http://localhost:8077/v1/audio/transcriptions'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404
+--------------------------------------------------------------------------------
+
+[2026-02-02 13:19:51] asr_consumer_error (ASRManager)
+Session: 2aea5df3-7682-4349-9462-b391c02bc61c
+Message: Qwen3ASR async transcription failed: Client error '404 Not Found' for url 'http://localhost:8077/v1/audio/transcriptions'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404
+--------------------------------------------------------------------------------
+
+[2026-02-02 13:19:52] event_handler_error (Handler:_handle_turn_asr_end)
+Session: 2aea5df3-7682-4349-9462-b391c02bc61c
+Message: Qwen3ASR async transcription failed: Client error '404 Not Found' for url 'http://localhost:8077/v1/audio/transcriptions'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404
+--------------------------------------------------------------------------------
+
+[2026-02-02 13:19:54] asr_consumer_error (ASRManager)
+Session: 2aea5df3-7682-4349-9462-b391c02bc61c
+Message: Qwen3ASR async transcription failed: Client error '404 Not Found' for url 'http://localhost:8077/v1/audio/transcriptions'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404
+--------------------------------------------------------------------------------
+
+[2026-02-02 13:19:54] asr_consumer_error (ASRManager)
+Session: 2aea5df3-7682-4349-9462-b391c02bc61c
+Message: Qwen3ASR async transcription failed: Client error '404 Not Found' for url 'http://localhost:8077/v1/audio/transcriptions'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404
+--------------------------------------------------------------------------------
+
+[2026-02-02 13:19:54] event_handler_error (Handler:_handle_turn_asr_end)
+Session: 2aea5df3-7682-4349-9462-b391c02bc61c
+Message: Qwen3ASR async transcription failed: Client error '404 Not Found' for url 'http://localhost:8077/v1/audio/transcriptions'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404
+--------------------------------------------------------------------------------
+
+[2026-02-02 13:19:59] asr_consumer_error (ASRManager)
+Session: 2aea5df3-7682-4349-9462-b391c02bc61c
+Message: Qwen3ASR async transcription failed: Client error '404 Not Found' for url 'http://localhost:8077/v1/audio/transcriptions'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404
+--------------------------------------------------------------------------------
+
+[2026-02-02 13:19:59] asr_consumer_error (ASRManager)
+Session: 2aea5df3-7682-4349-9462-b391c02bc61c
+Message: Qwen3ASR async transcription failed: Client error '404 Not Found' for url 'http://localhost:8077/v1/audio/transcriptions'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404
+--------------------------------------------------------------------------------
+
+[2026-02-02 13:19:59] event_handler_error (Handler:_handle_turn_asr_end)
+Session: 2aea5df3-7682-4349-9462-b391c02bc61c
+Message: Qwen3ASR async transcription failed: Client error '404 Not Found' for url 'http://localhost:8077/v1/audio/transcriptions'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404
+--------------------------------------------------------------------------------
+
+[2026-02-02 13:28:00] asr_consumer_error (ASRManager)
+Session: c479d71e-2c9e-4fee-977f-ebf9f59c8e0f
+Message: Qwen3ASR async transcription failed: Client error '404 Not Found' for url 'http://localhost:8077/v1/audio/transcriptions'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404
+--------------------------------------------------------------------------------
+
+[2026-02-02 13:28:00] asr_consumer_error (ASRManager)
+Session: c479d71e-2c9e-4fee-977f-ebf9f59c8e0f
+Message: Qwen3ASR async transcription failed: Client error '404 Not Found' for url 'http://localhost:8077/v1/audio/transcriptions'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404
+--------------------------------------------------------------------------------
+
+[2026-02-02 13:28:00] event_handler_error (Handler:_handle_turn_asr_end)
+Session: c479d71e-2c9e-4fee-977f-ebf9f59c8e0f
+Message: Qwen3ASR async transcription failed: Client error '404 Not Found' for url 'http://localhost:8077/v1/audio/transcriptions'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404
+--------------------------------------------------------------------------------
+
+[2026-02-02 13:32:02] asr_consumer_error (ASRManager)
+Session: 8d8b1f46-934a-4237-9876-d504576e7317
+Message: Qwen3ASR async transcription failed: Client error '404 Not Found' for url 'http://localhost:8077/v1/audio/transcriptions'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404
+--------------------------------------------------------------------------------
+
+[2026-02-02 13:32:04] asr_consumer_error (ASRManager)
+Session: 8d8b1f46-934a-4237-9876-d504576e7317
+Message: Qwen3ASR async transcription failed: Client error '404 Not Found' for url 'http://localhost:8077/v1/audio/transcriptions'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404
+--------------------------------------------------------------------------------
+
+[2026-02-02 13:32:04] event_handler_error (Handler:_handle_turn_asr_end)
+Session: 8d8b1f46-934a-4237-9876-d504576e7317
+Message: Qwen3ASR async transcription failed: Client error '404 Not Found' for url 'http://localhost:8077/v1/audio/transcriptions'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404
+--------------------------------------------------------------------------------
+

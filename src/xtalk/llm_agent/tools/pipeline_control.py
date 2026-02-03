@@ -293,9 +293,9 @@ User: “算了不用了”
         if operation == "query":
             if not instruction:
                 return "Error: instruction is required for query operation"
-            return "gui_agent_query_sent"
+            return "GUI agent has received the message and started the operation"
         elif operation == "stop_action":
-            return "gui_agent_stop_sent"
+            return "GUI agent has received the stop message and stopped the operation"
         else:
             return f"Error: unknown operation '{operation}'"
 
