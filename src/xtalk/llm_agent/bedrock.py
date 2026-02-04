@@ -167,6 +167,8 @@ Caption and thought:
         voice_names: Optional[List[str]] = None,
         emotions: Optional[List[str]] = None,
         tools: Optional[List[Union[BaseTool, Callable[[], BaseTool]]]] = None,
+        enable_web_search: bool = True,
+        enable_gui_agent: bool = True,
     ):
         """Initialize the Bedrock agent."""
         # Handle model initialization - support dict config for BedrockClaudeChatModel
@@ -177,6 +179,8 @@ Caption and thought:
         self.model = model
         self.voice_names = list(voice_names or [])
         self.emotions = list(emotions or [])
+        self.enable_web_search = enable_web_search
+        self.enable_gui_agent = enable_gui_agent
 
         self._bind_tools(tools)
 
@@ -244,10 +248,12 @@ Caption and thought:
                     )
                 )
             factories.append(build_silence_tool)
-            factories.append(build_web_search_tool)
+            if self.enable_web_search:
+                factories.append(build_web_search_tool)
             factories.append(build_time_tool)
             factories.append(build_set_speed_tool)
-            factories.append(build_gui_agent_tool)
+            if self.enable_gui_agent:
+                factories.append(build_gui_agent_tool)
             factories.append(build_exit_conversation_tool)
         except Exception as e:
             logger.warning(f"Failed to build tools: {e}")
@@ -865,6 +871,8 @@ Your response should be catered to the given Chat history, e.g. respond in the s
             voice_names=self.voice_names,
             emotions=self.emotions,
             tools=tool_factories,
+            enable_web_search=self.enable_web_search,
+            enable_gui_agent=self.enable_gui_agent,
         )
 
     def add_tools(

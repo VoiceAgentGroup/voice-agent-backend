@@ -1,6 +1,6 @@
 {
     "service_config": {
-        "turn_detection_enabled": true,
+        "turn_detection_enabled": false,
         "turn_detection": {
             "api_url": "http://localhost:30002/v1/chat/completions",
             "model": "qwen3-1.7b",

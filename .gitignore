@@ -187,3 +187,5 @@ server_configs/
 /data/
 
 clash-for-linux/
+
+log/

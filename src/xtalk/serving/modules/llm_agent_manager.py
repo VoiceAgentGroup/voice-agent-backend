@@ -497,11 +497,14 @@ class LLMAgentManager(Manager):
             if hasattr(agent, "fix_orphaned_tool_calls"):
                 agent.fix_orphaned_tool_calls()
 
-            # Start a new generation task with the GUI feedback
-            self._turn_id += 1
-            self._llm_task = asyncio.create_task(self._generate_response(feedback_msg))
-            self._paused = False
-            self._resume_event.set()
+            # Publish TurnLLMAgentStartRequested event to trigger generation
+            # This ensures ConversationLogger can capture GUI Agent notifications
+            await self.event_bus.publish(
+                TurnLLMAgentStartRequested(
+                    session_id=self.session_id,
+                    text=feedback_msg,
+                )
+            )
 
     async def shutdown(self) -> None:
         await self._cancel_running_task()

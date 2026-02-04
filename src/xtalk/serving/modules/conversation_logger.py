@@ -15,6 +15,7 @@ from ..events import (
     LLMAgentResponseFinish,
     ToolCallOccurred,
     ErrorOccurred,
+    TurnLLMAgentStartRequested,
 )
 from ...log_utils import logger
 
@@ -144,6 +145,36 @@ class ConversationLogger(Manager):
             "tool_calls": [],
         }
         self._tool_calls = []
+    
+    @Manager.event_handler(TurnLLMAgentStartRequested, priority=50)
+    async def _on_llm_agent_start_requested(self, event: TurnLLMAgentStartRequested) -> None:
+        """Record LLM agent start request (e.g., GUI Agent notifications)."""
+        text = getattr(event, "text", "") or ""
+        if not text:
+            return
+        
+        # Only create a new turn if this is a GUI Agent notification
+        # (regular ASR inputs are handled by ASRResultFinal)
+        if text.startswith("[GUI Agent 通知]"):
+            # If there's already a current turn, write it first
+            if self._current_turn:
+                if not self._current_turn.get("llm_response"):
+                    self._current_turn["is_ignored"] = False
+                    self._current_turn["llm_response"] = "[Incomplete - no LLM response]"
+                log_content = self._format_turn_section(self._current_turn)
+                self._write_log(log_content)
+            
+            # Start a new turn for GUI Agent notification
+            self._turn_id += 1
+            self._current_turn = {
+                "turn_id": self._turn_id,
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "asr_text": text,  # GUI notification is treated as input
+                "is_ignored": False,
+                "llm_response": "",
+                "tool_calls": [],
+            }
+            self._tool_calls = []
     
     @Manager.event_handler(LLMAgentResponseFinish, priority=50)
     async def _on_llm_response_finish(self, event: LLMAgentResponseFinish) -> None:

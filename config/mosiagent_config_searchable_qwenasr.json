@@ -1,0 +1,83 @@
+{
+    "service_config": {
+        "turn_detection_enabled": true,
+        "turn_detection": {
+            "api_url": "http://localhost:30002/v1/chat/completions",
+            "model": "qwen3-1.7b",
+            "extra_body": {
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            }
+        }
+    },
+    "asr": {
+        "type": "Qwen3ASR",
+        "params": {
+            "base_url": "http://localhost:8077/v1",
+            "model": "Qwen/Qwen3-ASR-1.7B",
+            "api_key": "EMPTY",
+            "request_timeout": 60.0
+        }
+    },
+    "llm_agent": {
+        "type": "DefaultAgent",
+        "params": {
+            "model": {
+                "api_key": "sk-5e0a7682be5e4835835e0c3e9e597095",
+                "model": "qwen-plus",
+                "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "extra_body": {
+                    "enable_search": true,
+                    "enable_thinking": false
+                }
+            },
+            "enable_web_search": false,
+            "enable_gui_agent": false,
+            "voice_names": [
+                "Simo",
+                "姚明",
+                "奶龙"
+            ]
+        }
+    },
+    "tts": {
+        "type": "SeedTTS",
+        "params": {
+            "voice_type": "S_zPAJABYN1",
+            "speed_ratio": 2.0,
+            "resource_id": "seed-icl-2.0",
+            "appid": "3607159147",
+            "access_token": "PWGSDP8JKGUZKDlaakdoUacrvVqpHAqX",
+            "voice_map": {
+                "Simo": "S_zPAJABYN1",
+                "simo": "S_zPAJABYN1",
+                "default": "S_zPAJABYN1",
+                "姚明": "S_rHyJABYN1",
+                "yaoming": "S_rHyJABYN1",
+                "奶龙": "S_ZerJABYN1",
+                "nailong": "S_ZerJABYN1"
+            }
+        }
+    },
+    "_comment_thought_rewriter": "Generates internal thoughts/reasoning summary",
+    "thought_rewriter": {
+        "type": "DefaultThoughtRewriter",
+        "params": {
+            "model": {
+                "api_key": "sk-5e0a7682be5e4835835e0c3e9e597095",
+                "model": "qwen-plus",
+                "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1"
+            }
+        }
+    },
+    "_comment_embeddings": "For RAG/document retrieval (upload docs via /api/upload)",
+    "embeddings": {
+        "type": "OpenAIEmbeddings",
+        "params": {
+            "api_key": "sk-5e0a7682be5e4835835e0c3e9e597095",
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "model": "text-embedding-v3"
+        }
+    }
+}
