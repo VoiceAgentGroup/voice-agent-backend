@@ -17,6 +17,8 @@ from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResu
 from langchain_core.messages import ToolCallChunk
 from langchain_core.tools import BaseTool
 
+from .request_context_logger import append_llm_request_context
+
 
 class BedrockClaudeChatModel(BaseChatModel):
     """LangChain adapter for AWS Bedrock Claude models using native inference API."""
@@ -339,6 +341,17 @@ class BedrockClaudeChatModel(BaseChatModel):
         request_body = self._build_request_body(
             anthropic_messages, system=system_content, stop=stop
         )
+        # Log exact payload sent to Bedrock API (system + messages + tools)
+        try:
+            append_llm_request_context(
+                provider="bedrock_anthropic",
+                model=self.model_id,
+                mode="non_stream",
+                payload=request_body,
+            )
+        except Exception:
+            # Never break inference due to logging failures
+            pass
         request_json = json.dumps(request_body)
 
         try:
@@ -388,6 +401,17 @@ class BedrockClaudeChatModel(BaseChatModel):
         request_body = self._build_request_body(
             anthropic_messages, system=system_content, stop=stop
         )
+        # Log exact payload sent to Bedrock API (system + messages + tools)
+        try:
+            append_llm_request_context(
+                provider="bedrock_anthropic",
+                model=self.model_id,
+                mode="stream",
+                payload=request_body,
+            )
+        except Exception:
+            # Never break inference due to logging failures
+            pass
         request_json = json.dumps(request_body)
         print(f"DEBUG: Request body keys: {list(request_body.keys())}, has tools: {'tools' in request_body}", flush=True)
 

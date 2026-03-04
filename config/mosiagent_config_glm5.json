@@ -1,0 +1,80 @@
+{
+    "service_config": {
+        "turn_detection_enabled": false,
+        "turn_detection": {
+            "api_url": "http://localhost:30002/v1/chat/completions",
+            "model": "qwen3-1.7b",
+            "extra_body": {
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            }
+        }
+    },
+    "asr": {
+        "type": "Qwen3ASR",
+        "params": {
+            "base_url": "http://localhost:8077/v1",
+            "model": "Qwen/Qwen3-ASR-1.7B",
+            "api_key": "EMPTY",
+            "request_timeout": 60.0
+        }
+    },
+    "llm_agent": {
+        "type": "DefaultAgent",
+        "params": {
+            "model": {
+                "api_key": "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",
+                "model": "z-ai/glm-5",
+                "base_url": "https://openrouter.ai/api/v1",
+                "extra_body": {
+                    "reasoning": {
+                        "enabled": false
+                    }
+                },
+                "temperature": 0.3
+            },
+            "voice_names": [
+                "Simo",
+                "姚明",
+                "奶龙"
+            ]
+        }
+    },
+    "tts": {
+        "type": "IndexTTS",
+        "params": {
+            "port": 6006,
+            "voices": [
+                {
+                    "name": "yliu",
+                    "path": "/app/audio_prompts/yliu.wav"
+                },
+                {
+                    "name": "xjzhao",
+                    "path": "/app/audio_prompts/xjzhao.wav"
+                }
+            ]
+        }
+    },
+    "_comment_thought_rewriter": "Generates internal thoughts/reasoning summary",
+    "thought_rewriter": {
+        "type": "DefaultThoughtRewriter",
+        "params": {
+            "model": {
+                "api_key": "sk-5e0a7682be5e4835835e0c3e9e597095",
+                "model": "qwen-plus",
+                "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1"
+            }
+        }
+    },
+    "_comment_embeddings": "For RAG/document retrieval (upload docs via /api/upload)",
+    "embeddings": {
+        "type": "OpenAIEmbeddings",
+        "params": {
+            "api_key": "sk-5e0a7682be5e4835835e0c3e9e597095",
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "model": "text-embedding-v3"
+        }
+    }
+}

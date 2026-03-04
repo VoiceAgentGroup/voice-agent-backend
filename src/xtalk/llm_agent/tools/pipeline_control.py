@@ -220,9 +220,9 @@ Use the action type `query` whenever the user has ANY intent for you to perform 
   - “帮我看看我有没有未读邮件”
 
 For `query`:
-- Translate the user’s intent into concrete, step-by-step GUI actions.
+- Translate the user’s intent into concrete GUI operation.
 - Execute the operation via the GUI agent.
-- DO NOT respond with text.
+- Respond with "操作已经开始执行"
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━
 STOP_ACTION (HIGHEST PRIORITY)
@@ -249,7 +249,7 @@ STOP OVERRIDE RULE (ABSOLUTE PRIORITY):
   → IMMEDIATELY trigger `stop_action`
   → DO NOT continue, modify, or resume any previous operation
   → DO NOT ask for confirmation
-  → Wait for a new explicit instruction
+  → Wait for a new instruction
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━
 GLOBAL RULES
@@ -293,9 +293,9 @@ User: “算了不用了”
         if operation == "query":
             if not instruction:
                 return "Error: instruction is required for query operation"
-            return "GUI agent has received the message and started the operation"
+            return "操作已经开始执行"
         elif operation == "stop_action":
-            return "GUI agent has received the stop message and stopped the operation"
+            return "操作已停止"
         else:
             return f"Error: unknown operation '{operation}'"
 

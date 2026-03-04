@@ -1,6 +1,6 @@
 {
     "service_config": {
-        "turn_detection_enabled": true,
+        "turn_detection_enabled": false,
         "turn_detection": {
             "api_url": "http://localhost:30002/v1/chat/completions",
             "model": "qwen3-1.7b",
@@ -61,7 +61,7 @@
         "params": {
             "model": {
                 "api_key": "sk-5e0a7682be5e4835835e0c3e9e597095",
-                "model": "qwen-plus-2025-12-01",
+                "model": "qwen-plus",
                 "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1"
             }
         }
