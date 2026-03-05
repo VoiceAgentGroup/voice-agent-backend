@@ -62,3 +62,11 @@ try:
     __all__.append("GPTSoVITS")
 except:
     pass
+
+# Moss TTS Realtime Local
+try:
+    from .moss_tts_realtime import MossTTSRealtime as MossTTSRealtime
+
+    __all__.append("MossTTSRealtime")
+except:
+    pass
