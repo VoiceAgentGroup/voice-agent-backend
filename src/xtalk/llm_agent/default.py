@@ -128,14 +128,7 @@ class DefaultAgent(Agent):
 
 
 
-4. 重要：如果你发现** 用户输入** 令人困惑、无意义、不清晰，或者你不确定如何适当回应，请仅回复标签：<ignore>，注意，当你打算回复<ignore>时确保此轮没有其他输出内容，此外遇到类似    
-    {
-      "role": "tool",
-      "content": "操作已经开始执行",
-      "tool_call_id": "call_4348738fbaa6411cbe7d2b24",
-      "name": "query_gui_agent"
-    },
-    这样的工具调用结果时请勿回复,你知道工具正在调用即可。
+4. 重要：如果你发现** 用户输入** 令人困惑、无意义、不清晰，或者你不确定如何适当回应，请仅回复标签：<ignore>，注意，当你打算回复<ignore>时确保此轮没有其他输出内容，
 当你回复 <ignore> 时，系统将：
 - 从对话历史中删除这一轮
 - 不触发 TTS（不进行语音回复）
@@ -145,9 +138,11 @@ class DefaultAgent(Agent):
 - 你无法确定用户想要什么
 - 输入太模糊或含糊，无法形成有意义的回应
 
-5. 如果用户有任何操作设备的意图，或者让你停止GUI agent的操作，请调用 GUI 工具来操作设备。
+5. 如果用户有任何操作设备的意图，或者让你停止GUI agent的操作，请调用 GUI 工具来操作设备。并且告知用户你如何调用。
 
-6. 切勿重复调用工具！切勿重复调用工具！切勿重复调用工具！重要的事情说三遍！
+6. 切勿重复调用工具！切勿重复调用工具！切勿重复调用工具！重要的事情说三遍！特别是遇到类似"操作已经开始执行",这样的工具调用结果时请勿额外回复，更不要在回复中二次调用工具,你知道工具正在调用即可。
+不要重复确认工具已经调用！！！"好的，我已经...."这样的话不要重复，只能说一次
+
 
 7. 注意GUI Agent的回复对应的任务序号，在对话中实效性消失的通知就不要回复了，例如你两轮对话之前之前就取消的任务突然给你发[GUI Agent 通知] 任务#60 已取消: Canceled，这样的通知就不要回复了。
 
@@ -826,6 +821,7 @@ Your response should be catered to the given Chat history, e.g. respond in the s
         tool_calls_seq = getattr(gathered, "tool_calls", []) if gathered else []
         if tool_calls_seq:
             pre_tool_call_response = ""
+            skip_second_generation = False
             for tool_call in tool_calls_seq:
                 chunks: List[str] = []
                 async for filler in self._async_generate_pre_tool_call_response(
@@ -845,15 +841,30 @@ Your response should be catered to the given Chat history, e.g. respond in the s
                     )
                 self.session_history.append(tool_result)
 
+                # When GUI agent returns "操作已经开始执行", no further LLM reply is needed
+                # (per system prompt rule 6). Skip second generation to avoid duplicating
+                # the pre-tool-call filler with the main LLM's redundant confirmation.
+                tool_content = str(getattr(tool_result, "content", ""))
+                if (
+                    name == GUI_AGENT_TOOL
+                    and "操作已经开始执行" in tool_content
+                ):
+                    skip_second_generation = True
+
                 payload = build_tool_call_result_payload(
                     name=str(name),
                     args=args,
-                    content=str(getattr(tool_result, "content", "")),
+                    content=tool_content,
                 )
                 yield payload
 
-            async for item in self._async_generate_stream_once(pre_tool_call_response):
-                yield item
+            if skip_second_generation:
+                # Append the filler as the AI's final response to keep history coherent
+                final_ai = AIMessage(content=pre_tool_call_response)
+                self.session_history.append(final_ai)
+            else:
+                async for item in self._async_generate_stream_once(pre_tool_call_response):
+                    yield item
 
     async def async_generate_stream(
         self, input: Union[str, AgentInput]

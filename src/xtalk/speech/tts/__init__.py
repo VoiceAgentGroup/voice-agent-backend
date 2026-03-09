@@ -69,3 +69,11 @@ try:
     __all__.append("SeedTTS")
 except Exception as e:
     print(f"Failed to import SeedTTS: {e}")
+
+# Moss TTS Realtime Local
+try:
+    from .moss_tts_realtime import MossTTSRealtime as MossTTSRealtime
+
+    __all__.append("MossTTSRealtime")
+except:
+    pass

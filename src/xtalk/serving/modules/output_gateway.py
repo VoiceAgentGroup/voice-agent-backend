@@ -604,6 +604,7 @@ class OutputGateway(EventListenerMixin):
                 {
                     "operation": event.operation,
                     "extra_params": event.extra_params,
+                    "task_id": event.task_id,
                 },
                 event,
             )
