@@ -459,6 +459,7 @@ class OutputGateway(EventListenerMixin):
                         "action": "tts_chunk_meta",
                         "data": {
                             "chunk_index": chunk_index,
+                            "sample_rate": getattr(event, "sample_rate", 48000),
                         },
                     }
                 )

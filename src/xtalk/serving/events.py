@@ -223,6 +223,7 @@ class TTSChunkGenerated(BaseEvent):
     TYPE: ClassVar[str] = "tts.chunk_generated"
     audio_chunk: bytes = b""
     chunk_index: int = 0  # Frame index used by frontend confirmations
+    sample_rate: int = 48000
 
 
 @dataclass

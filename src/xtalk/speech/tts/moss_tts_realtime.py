@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Dict, Iterable, List, Optional
+import threading
+import time
+import uuid
+import queue
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterable, Iterator, List, Optional, AsyncIterator
 
 import numpy as np
 import requests
@@ -17,25 +22,35 @@ except ImportError:
 MOSS_SERVER_SAMPLE_RATE = 24000
 
 
+@dataclass
+class _LiveSessionState:
+    session_id: str
+    audio_queue: "queue.Queue[Optional[bytes]]" = field(default_factory=queue.Queue)
+    audio_thread: Optional[threading.Thread] = None
+    error: Exception | None = None
+    closed: bool = False
+
+
 class MossTTSRealtime(TTS):
     """
     HTTP-based MOSS realtime TTS adapter.
-    Uses the same call pattern as `moss_tts_realtime/tts_client.py`:
-    POST JSON to `/tts/stream` and consume streaming PCM bytes.
+    Uses the same split-session call pattern as `tts_client.py`:
+    `/tts/session/start` -> `/tts/session/{id}/audio` -> `/tts/session/push` -> `/tts/session/close`.
 
-    Backend returns 24 kHz PCM. If `sample_rate` is set to a different value
-    (e.g. 48000 or 44100 for playback), output is resampled with soxr when
-    available; otherwise output remains 24 kHz.
+    Backend returns 24 kHz PCM and this adapter resamples it to the configured
+    output sample rate (48 kHz by default).
 
     Supports voice switching via `voices` (list of {"name", "path"}) for both
     frontend UI and LLM set_voice tool.
     """
 
-    DEFAULT_URL = "http://127.0.0.1:8083/tts/stream"
+    DEFAULT_URL = "http://127.0.0.1:8083"
     DEFAULT_CHUNK_SIZE = 4096
     DEFAULT_CONNECT_TIMEOUT = 10.0
     DEFAULT_READ_TIMEOUT = 600.0
-    DEFAULT_SAMPLE_RATE = 24000
+    DEFAULT_SAMPLE_RATE = 48000
+    DEFAULT_DELTA_CHUNK_CHARS = 10
+    DEFAULT_PUSH_DELAY_SECONDS = 0.0
 
     def clone(self) -> "MossTTSRealtime":
         return MossTTSRealtime(
@@ -48,6 +63,8 @@ class MossTTSRealtime(TTS):
             chunk_size=self._chunk_size,
             connect_timeout=self._connect_timeout,
             read_timeout=self._read_timeout,
+            delta_chunk_chars=self._delta_chunk_chars,
+            push_delay_seconds=self._push_delay_seconds,
             extra_payload=self._extra_payload.copy(),
             extra_headers=self._extra_headers.copy(),
         )
@@ -63,10 +80,12 @@ class MossTTSRealtime(TTS):
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         read_timeout: float = DEFAULT_READ_TIMEOUT,
+        delta_chunk_chars: int = DEFAULT_DELTA_CHUNK_CHARS,
+        push_delay_seconds: float = DEFAULT_PUSH_DELAY_SECONDS,
         extra_payload: Optional[Dict[str, Any]] = None,
         extra_headers: Optional[Dict[str, str]] = None,
     ) -> None:
-        self.url = url
+        self.url = self._normalize_base_url(url)
         self.user_text = user_text
         self.prompt_audio = prompt_audio
         self.user_audio = user_audio
@@ -81,23 +100,271 @@ class MossTTSRealtime(TTS):
         self._chunk_size = max(1, int(chunk_size))
         self._connect_timeout = float(connect_timeout)
         self._read_timeout = float(read_timeout)
+        self._delta_chunk_chars = max(1, int(delta_chunk_chars))
+        self._push_delay_seconds = max(0.0, float(push_delay_seconds))
         self._extra_payload: Dict[str, Any] = (
             extra_payload.copy() if extra_payload else {}
         )
         self._extra_headers: Dict[str, str] = (
             extra_headers.copy() if extra_headers else {}
         )
+        self._turn_taking_flag = True
+        self._session_lock = threading.RLock()
+        self._live_session: _LiveSessionState | None = None
 
-    def _build_payload(self, text: str) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {"text": text}
-        # if self.user_text:
-        #     payload["user_text"] = self.user_text
-        if self.prompt_audio:
-            payload["prompt_audio"] = self.prompt_audio
-        # if self.user_audio:
-        #     payload["user_audio"] = self.user_audio
+    @staticmethod
+    def _normalize_base_url(url: str) -> str:
+        normalized = (url or "").strip().rstrip("/")
+        if normalized.endswith("/tts/stream"):
+            return normalized[: -len("/tts/stream")]
+        if normalized.endswith("/tts/session/start"):
+            return normalized[: -len("/tts/session/start")]
+        return normalized
+
+    def _endpoint(self, path: str) -> str:
+        return f"{self.url}{path}"
+
+    def _build_start_payload(self, session_id: str) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "session_id": session_id,
+            "assistant_text": None,
+            "user_text": self.user_text or None,
+            "prompt_audio": self.prompt_audio,
+            "user_audio": self.user_audio,
+            "new_turn": True,
+        }
         payload.update(self._extra_payload)
         return payload
+
+    def _build_push_payload(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        is_final: bool,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "session_id": session_id,
+            "text": text,
+            "is_final": bool(is_final),
+        }
+        return payload
+
+    @staticmethod
+    def _iter_text_deltas(text: str, chunk_chars: int) -> Iterator[str]:
+        text = text or ""
+        step = max(1, int(chunk_chars))
+        for idx in range(0, len(text), step):
+            yield text[idx : idx + step]
+
+    def _start_session(self, session_id: str, timeout: tuple[float, float]) -> None:
+        resp = requests.post(
+            self._endpoint("/tts/session/start"),
+            json=self._build_start_payload(session_id),
+            headers=self._extra_headers or None,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+
+    def _push_text(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        is_final: bool,
+        timeout: tuple[float, float],
+    ) -> None:
+        resp = requests.post(
+            self._endpoint("/tts/session/push"),
+            json=self._build_push_payload(session_id, text, is_final=is_final),
+            headers=self._extra_headers or None,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+
+    def _close_session(self, session_id: str, timeout: tuple[float, float]) -> None:
+        resp = requests.post(
+            self._endpoint("/tts/session/close"),
+            json={"session_id": session_id},
+            headers=self._extra_headers or None,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+
+    def set_turn_taking_flag(self, is_new_turn: bool) -> None:
+        self._turn_taking_flag = bool(is_new_turn)
+
+    class _PushState:
+        def __init__(self) -> None:
+            self.error: Exception | None = None
+
+    @property
+    def supports_incremental_streaming(self) -> bool:
+        return True
+
+    def _push_text_worker(
+        self,
+        session_id: str,
+        text: str,
+        timeout: tuple[float, float],
+        state: "MossTTSRealtime._PushState",
+    ) -> None:
+        try:
+            deltas = list(self._iter_text_deltas(text, self._delta_chunk_chars))
+            if not deltas:
+                raise ValueError("Text for MossTTSRealtime synthesis cannot be empty.")
+
+            for idx, delta in enumerate(deltas):
+                self._push_text(
+                    session_id,
+                    delta,
+                    is_final=idx == len(deltas) - 1,
+                    timeout=timeout,
+                )
+                if self._push_delay_seconds > 0 and idx < len(deltas) - 1:
+                    time.sleep(self._push_delay_seconds)
+        except Exception as exc:
+            state.error = exc
+            try:
+                self._close_session(session_id, timeout)
+            except Exception:
+                pass
+
+    def _audio_reader_worker(
+        self,
+        session: _LiveSessionState,
+        timeout: tuple[float, float],
+    ) -> None:
+        resampler = None
+        try:
+            with requests.get(
+                self._endpoint(f"/tts/session/{session.session_id}/audio"),
+                headers=self._extra_headers or None,
+                stream=True,
+                timeout=timeout,
+            ) as resp:
+                resp.raise_for_status()
+                server_sample_rate = int(
+                    resp.headers.get(
+                        "X-Audio-Sample-Rate", str(MOSS_SERVER_SAMPLE_RATE)
+                    )
+                )
+                buffer = b""
+                for chunk in resp.iter_content(chunk_size=self._chunk_size):
+                    if not chunk:
+                        continue
+                    buffer += chunk
+                    n_samples = len(buffer) // 2
+                    if n_samples == 0:
+                        continue
+                    keep = n_samples * 2
+                    use, buffer = buffer[:keep], buffer[keep:]
+                    audio_float = self._pcm_s16le_to_float32(use)
+                    out_float = self._resample_float32(
+                        audio_float, server_sample_rate, self._sample_rate
+                    )
+                    if out_float.size > 0:
+                        session.audio_queue.put(self._float32_to_pcm_s16le(out_float))
+        except Exception as exc:
+            session.error = exc
+        finally:
+            session.audio_queue.put(None)
+
+    def begin_streaming_turn(self) -> None:
+        timeout = (self._connect_timeout, self._read_timeout)
+        with self._session_lock:
+            self.abort_streaming_turn()
+            session = _LiveSessionState(session_id=str(uuid.uuid4()))
+            self._start_session(session.session_id, timeout)
+            session.audio_thread = threading.Thread(
+                target=self._audio_reader_worker,
+                args=(session, timeout),
+                daemon=True,
+            )
+            session.audio_thread.start()
+            self._live_session = session
+
+    def append_streaming_text(self, text: str, *, is_final: bool = False) -> None:
+        timeout = (self._connect_timeout, self._read_timeout)
+        with self._session_lock:
+            session = self._live_session
+            if session is None or session.closed:
+                raise RuntimeError("No active MossTTSRealtime streaming turn.")
+        deltas = list(self._iter_text_deltas(text, self._delta_chunk_chars))
+        if not deltas and not is_final:
+            return
+        if not deltas and is_final:
+            self._push_text(session.session_id, "", is_final=True, timeout=timeout)
+            return
+
+        for idx, delta in enumerate(deltas):
+            last_delta = idx == len(deltas) - 1
+            self._push_text(
+                session.session_id,
+                delta,
+                is_final=is_final and last_delta,
+                timeout=timeout,
+            )
+            if self._push_delay_seconds > 0 and not (is_final and last_delta):
+                time.sleep(self._push_delay_seconds)
+
+    def iter_streaming_audio(self) -> Iterator[bytes]:
+        with self._session_lock:
+            session = self._live_session
+            if session is None:
+                raise RuntimeError("No active MossTTSRealtime streaming turn.")
+        while True:
+            item = session.audio_queue.get()
+            if item is None:
+                break
+            yield item
+        if session.error is not None:
+            raise RuntimeError(
+                f"MossTTSRealtime audio stream failed: {session.error}"
+            ) from session.error
+
+    async def async_iter_streaming_audio(self) -> AsyncIterator[bytes]:
+        loop = asyncio.get_running_loop()
+        iterator = self.iter_streaming_audio()
+        try:
+            while True:
+                def safe_next():
+                    try:
+                        return next(iterator)
+                    except StopIteration:
+                        return None
+
+                chunk = await loop.run_in_executor(None, safe_next)
+                if chunk is None:
+                    break
+                yield chunk
+        finally:
+            close = getattr(iterator, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
+    def abort_streaming_turn(self) -> None:
+        session = self._live_session
+        if session is None:
+            return
+        self._live_session = None
+        if session.closed:
+            return
+        session.closed = True
+        timeout = (self._connect_timeout, self._read_timeout)
+        try:
+            self._close_session(session.session_id, timeout)
+        except Exception:
+            pass
+        try:
+            session.audio_queue.put_nowait(None)
+        except Exception:
+            pass
+        if session.audio_thread is not None and session.audio_thread.is_alive():
+            session.audio_thread.join(timeout=1.0)
 
     @staticmethod
     def _pcm_s16le_to_float32(pcm_bytes: bytes) -> np.ndarray:
@@ -111,41 +378,59 @@ class MossTTSRealtime(TTS):
         clipped = np.clip(audio_float, -1.0, 1.0)
         return (clipped * 32767.0).astype(np.int16).tobytes()
 
+    @staticmethod
+    def _resample_float32(audio_float: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+        if src_sr == dst_sr:
+            return audio_float
+        if soxr is not None:
+            return soxr.resample(audio_float, src_sr, dst_sr).astype(np.float32)
+
+        src = np.asarray(audio_float, dtype=np.float32).reshape(-1)
+        if src.size == 0:
+            return src
+        src_idx = np.arange(src.shape[0], dtype=np.float32)
+        dst_len = max(1, int(round(src.shape[0] * float(dst_sr) / float(src_sr))))
+        dst_idx = np.linspace(0, max(0, src.shape[0] - 1), dst_len, dtype=np.float32)
+        return np.interp(dst_idx, src_idx, src).astype(np.float32)
+
     def synthesize_stream(
         self, text: str, chunk_timeout: Optional[float] = None
     ) -> Iterable[bytes]:
         if not text or not text.strip():
             raise ValueError("Text for MossTTSRealtime synthesis cannot be empty.")
 
-        payload = self._build_payload(text)
         read_timeout = (
             self._read_timeout if chunk_timeout is None else float(chunk_timeout)
         )
         timeout = (self._connect_timeout, read_timeout)
         got_audio = False
-        need_resample = (
-            soxr is not None
-            and self._sample_rate != MOSS_SERVER_SAMPLE_RATE
-        )
-        resampler = None
-        if need_resample:
-            resampler = soxr.ResampleStream(
-                in_rate=MOSS_SERVER_SAMPLE_RATE,
-                out_rate=self._sample_rate,
-                num_channels=1,
-                dtype="float32",
-            )
+        session_id = str(uuid.uuid4())
+        push_state = self._PushState()
+        push_thread: threading.Thread | None = None
         buffer = b""
 
         try:
-            with requests.post(
-                self.url,
-                json=payload,
+            self._start_session(session_id, timeout)
+
+            push_thread = threading.Thread(
+                target=self._push_text_worker,
+                args=(session_id, text, timeout, push_state),
+                daemon=True,
+            )
+            push_thread.start()
+
+            with requests.get(
+                self._endpoint(f"/tts/session/{session_id}/audio"),
                 headers=self._extra_headers or None,
                 stream=True,
                 timeout=timeout,
             ) as resp:
                 resp.raise_for_status()
+                server_sample_rate = int(
+                    resp.headers.get(
+                        "X-Audio-Sample-Rate", str(MOSS_SERVER_SAMPLE_RATE)
+                    )
+                )
                 for chunk in resp.iter_content(chunk_size=self._chunk_size):
                     if not chunk:
                         continue
@@ -158,22 +443,26 @@ class MossTTSRealtime(TTS):
                     keep = n_samples * 2
                     use, buffer = buffer[:keep], buffer[keep:]
                     audio_float = self._pcm_s16le_to_float32(use)
-                    if resampler is not None:
-                        out_float = resampler.resample_chunk(audio_float, last=False)
-                    else:
-                        out_float = audio_float
+                    out_float = self._resample_float32(
+                        audio_float, server_sample_rate, self._sample_rate
+                    )
                     if out_float.size > 0:
                         yield self._float32_to_pcm_s16le(out_float)
-                # Flush resampler
-                if resampler is not None:
-                    tail = resampler.resample_chunk(
-                        np.empty(0, dtype=np.float32), last=True
-                    )
-                    if tail.size > 0:
-                        yield self._float32_to_pcm_s16le(tail)
                 # Trailing odd byte is dropped (backend should send even length)
         except requests.RequestException as exc:
             raise RuntimeError(f"MossTTSRealtime streaming failed: {exc}") from exc
+        finally:
+            try:
+                self._close_session(session_id, timeout)
+            except Exception:
+                pass
+            if push_thread is not None:
+                push_thread.join(timeout=1.0)
+
+        if push_state.error is not None:
+            raise RuntimeError(
+                f"MossTTSRealtime text push failed: {push_state.error}"
+            ) from push_state.error
 
         if not got_audio:
             raise RuntimeError("MossTTSRealtime returned no audio data.")

@@ -79,6 +79,7 @@ class TTSManager(Manager):
         self._sim_gen: bool = bool(self.config.get("sim_gen", False))
         self._segments_queue: Optional[asyncio.Queue] = None
         self._segments_task: Optional[asyncio.Task] = None
+        self._incremental_tts_audio_task: Optional[asyncio.Task] = None
 
         # Consumer status
         self._consumer_running = False
@@ -93,6 +94,12 @@ class TTSManager(Manager):
 
         # GUI agent task counter
         self._gui_agent_task_counter: int = 0
+
+        # Flag indicating whether the next TTS sentence belongs to a new LLM turn.
+        # Set to True on TurnTTSStartRequested, then cleared after the first
+        # sentence is enqueued. Used by certain TTS backends (e.g., MossTTSRealtime)
+        # to decide whether the current request starts a new conversational turn.
+        self._is_new_turn_for_tts: bool = False
 
         self._resume_event = asyncio.Event()
         self._resume_event.set()
@@ -113,6 +120,8 @@ class TTSManager(Manager):
         if not self._segments_task or self._segments_task.done():
             # Reset state before starting
             await self.reset_tts()
+            # Mark that the next sentence belongs to a new LLM turn
+            self._is_new_turn_for_tts = True
             await self._publish_tts_started()
 
             # Start downstream consumer and upstream producer
@@ -193,6 +202,24 @@ class TTSManager(Manager):
         self.pending_sentence_buffer = ""
         self._first_sentence_ready = False
         self._last_chunk_sent_for_tts = False
+        # Reset turn flag; next TurnTTSStartRequested will set it again
+        self._is_new_turn_for_tts = False
+
+        if self._incremental_tts_audio_task and not self._incremental_tts_audio_task.done():
+            self._incremental_tts_audio_task.cancel()
+            try:
+                await self._incremental_tts_audio_task
+            except asyncio.CancelledError:
+                pass
+        self._incremental_tts_audio_task = None
+
+        tts_model = self.pipeline.get_tts_model()
+        abort_fn = getattr(tts_model, "abort_streaming_turn", None)
+        if callable(abort_fn):
+            try:
+                abort_fn()
+            except Exception as e:
+                logger.warning("Failed to abort incremental TTS turn: %s", e)
 
         # Stop consumer
         await self._stop_consumer()
@@ -289,19 +316,29 @@ class TTSManager(Manager):
                             # Generate chunk index for playback confirmation
                             self._chunk_index_counter += 1
                             chunk_index = self._chunk_index_counter
+                            tts_model = self.pipeline.get_tts_model()
 
                             # Publish to frontend with the chunk index
                             event = TTSChunkGenerated(
                                 session_id=self.session_id,
                                 audio_chunk=processed_audio,
                                 chunk_index=chunk_index,
+                                sample_rate=getattr(tts_model, "sample_rate", 48000),
                             )
                             # Ensure ordering by waiting for completion
                             await self.event_bus.publish(
                                 event, wait_for_completion=True
                             )
                             # Emit TTSFinished when the last chunk has drained
-                            if self._last_chunk_sent_for_tts and self.tts_queue.empty():
+                            incremental_done = (
+                                self._incremental_tts_audio_task is None
+                                or self._incremental_tts_audio_task.done()
+                            )
+                            if (
+                                self._last_chunk_sent_for_tts
+                                and self.tts_queue.empty()
+                                and incremental_done
+                            ):
                                 await self.event_bus.publish(
                                     TTSFinished(session_id=self.session_id),
                                 )
@@ -359,6 +396,42 @@ class TTSManager(Manager):
 
     async def _add_text_for_tts(self, text: str, *, final: bool) -> None:
         """Generate TTS audio from text and enqueue sentence segments."""
+        tts_model = self.pipeline.get_tts_model()
+        if getattr(tts_model, "supports_incremental_streaming", False):
+            if text and not self._first_sentence_ready:
+                self._first_sentence_ready = True
+                await self.event_bus.publish(LLMFirstSentence(session_id=self.session_id))
+            if final:
+                self._last_chunk_sent_for_tts = True
+            if self._incremental_tts_audio_task is None:
+                begin_fn = getattr(tts_model, "begin_streaming_turn", None)
+                if callable(begin_fn):
+                    try:
+                        begin_fn()
+                    except Exception as e:
+                        logger.error(
+                            "Failed to begin incremental TTS turn - session: %s, error: %s",
+                            self.session_id,
+                            e,
+                        )
+                        await self._publish_error("tts_generation_error", str(e))
+                        return
+                    self._incremental_tts_audio_task = asyncio.create_task(
+                        self._pump_incremental_tts_audio(tts_model)
+                    )
+            append_fn = getattr(tts_model, "append_streaming_text", None)
+            if callable(append_fn):
+                try:
+                    append_fn(text, is_final=final)
+                except Exception as e:
+                    logger.error(
+                        "Incremental TTS text push failed: %s - session: %s",
+                        e,
+                        self.session_id,
+                    )
+                    await self._publish_error("tts_generation_error", str(e))
+            return
+
         text_len = len(text)
         self.pending_sentence_buffer += text
 
@@ -392,6 +465,24 @@ class TTSManager(Manager):
             )
             return
 
+        # Determine whether this sentence is the first one for a new LLM turn.
+        # This flag is only used by certain backends (e.g., MossTTSRealtime).
+        is_new_turn = self._is_new_turn_for_tts
+        if self._is_new_turn_for_tts:
+            self._is_new_turn_for_tts = False
+
+        # Inform TTS backend about turn-taking if it supports this hint.
+        set_flag = getattr(tts_model, "set_turn_taking_flag", None)
+        if callable(set_flag):
+            try:
+                set_flag(is_new_turn)
+            except Exception as e:
+                logger.warning(
+                    "Failed to set turn_taking_flag on TTS model %s: %s",
+                    type(tts_model).__name__,
+                    e,
+                )
+
         try:
             async for ch in self._synthesize_stream_with_fallback(tts_model, sentence):
                 await self.tts_queue.put(TTSQueueItem(ch))
@@ -401,6 +492,20 @@ class TTSManager(Manager):
         except Exception as e:
             logger.error(
                 "TTS synthesis error: %s - session: %s",
+                e,
+                self.session_id,
+            )
+            await self._publish_error("tts_generation_error", str(e))
+
+    async def _pump_incremental_tts_audio(self, tts_model: Any) -> None:
+        try:
+            async for ch in tts_model.async_iter_streaming_audio():
+                await self.tts_queue.put(TTSQueueItem(ch))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(
+                "Incremental TTS audio stream error: %s - session: %s",
                 e,
                 self.session_id,
             )
