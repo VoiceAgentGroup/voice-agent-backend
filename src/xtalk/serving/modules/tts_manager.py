@@ -484,8 +484,25 @@ class TTSManager(Manager):
                 )
 
         try:
+            t0 = asyncio.get_running_loop().time()
+            first_chunk_ms: Optional[float] = None
+            chunk_count = 0
             async for ch in self._synthesize_stream_with_fallback(tts_model, sentence):
+                chunk_count += 1
+                if first_chunk_ms is None:
+                    first_chunk_ms = (asyncio.get_running_loop().time() - t0) * 1000.0
+                    print(
+                        f"[TTS profile] synth TTFC first_chunk_ms={first_chunk_ms:.2f} "
+                        f"sentence_len={len(sentence)} session={self.session_id}",
+                        flush=True,
+                    )
                 await self.tts_queue.put(TTSQueueItem(ch))
+            total_ms = (asyncio.get_running_loop().time() - t0) * 1000.0
+            print(
+                f"[TTS profile] synth DONE total_ms={total_ms:.2f} chunks={chunk_count} "
+                f"sentence_len={len(sentence)} session={self.session_id}",
+                flush=True,
+            )
 
         except asyncio.CancelledError:
             raise

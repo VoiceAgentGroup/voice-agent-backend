@@ -1,4 +1,5 @@
 import asyncio
+import time
 from typing import (
     Iterable,
     Optional,
@@ -141,7 +142,7 @@ class DefaultAgent(Agent):
 5. 如果用户有任何操作设备的意图，或者让你停止GUI agent的操作，请调用 GUI 工具来操作设备。并且告知用户你如何调用。
 
 6. 切勿重复调用工具！切勿重复调用工具！切勿重复调用工具！重要的事情说三遍！特别是遇到类似"操作已经开始执行",这样的工具调用结果时请勿额外回复，更不要在回复中二次调用工具,你知道工具正在调用即可。
-不要重复确认工具已经调用！！！"好的，我已经...."这样的话不要重复，只能说一次
+不要重复确认工具已经调用！！！"好的，我已经...."这样的话不要重复，只能说一次，但请先说明你要做什么再调用工具
 
 
 7. 注意GUI Agent的回复对应的任务序号，在对话中实效性消失的通知就不要回复了，例如你两轮对话之前之前就取消的任务突然给你发[GUI Agent 通知] 任务#60 已取消: Canceled，这样的通知就不要回复了。
@@ -437,9 +438,28 @@ Your response should be catered to the given Chat history, e.g. respond in the s
                 content=f"Tool call name: {tool_call['name']}\nTool call arguments: {tool_call['args']}\nChat history:\n{self.get_chat_history()}"
             ),
         ]
+        t_api_start = time.perf_counter()
+        ttft_ms: Optional[float] = None
+        chunk_count = 0
+        print(
+            f"[LLM profile] astream START  messages={len(prompt_history)}  (pre-tool-call)",
+            flush=True,
+        )
         response = self.model.astream(prompt_history)
         async for chunk in response:
+            chunk_count += 1
+            if ttft_ms is None:
+                ttft_ms = (time.perf_counter() - t_api_start) * 1000
+                print(
+                    f"[LLM profile] astream TTFT   ttft_ms={ttft_ms:.2f}  (pre-tool-call)",
+                    flush=True,
+                )
             yield chunk.content
+        api_wall_ms = (time.perf_counter() - t_api_start) * 1000
+        print(
+            f"[LLM profile] astream DONE   api_wall_ms={api_wall_ms:.2f}  chunks={chunk_count}  (pre-tool-call)",
+            flush=True,
+        )
 
     async def _async_invoke_tool(self, tool_call: ToolCall) -> ToolMessage:
         name = tool_call["name"]
@@ -574,7 +594,21 @@ Your response should be catered to the given Chat history, e.g. respond in the s
                 except Exception:
                     pass
                 appended_to_history = False
+                t_api_start = time.perf_counter()
+                ttft_ms: Optional[float] = None
+                chunk_count = 0
+                print(
+                    f"[LLM profile] astream START  messages={len(history)}  (embedding helper)",
+                    flush=True,
+                )
                 async for chunk in self.model.astream(history):
+                    chunk_count += 1
+                    if ttft_ms is None:
+                        ttft_ms = (time.perf_counter() - t_api_start) * 1000
+                        print(
+                            f"[LLM profile] astream TTFT   ttft_ms={ttft_ms:.2f}  (embedding helper)",
+                            flush=True,
+                        )
                     response.content += chunk.content
                     yield chunk.content
                     if not appended_to_history:
@@ -589,6 +623,11 @@ Your response should be catered to the given Chat history, e.g. respond in the s
                         else:
                             self.session_history.append(response)
                         appended_to_history = True
+                api_wall_ms = (time.perf_counter() - t_api_start) * 1000
+                print(
+                    f"[LLM profile] astream DONE   api_wall_ms={api_wall_ms:.2f}  chunks={chunk_count}  (embedding helper)",
+                    flush=True,
+                )
             else:
                 # Log full context for OpenAI-compatible helper call (LangChain messages)
                 try:
@@ -614,7 +653,17 @@ Your response should be catered to the given Chat history, e.g. respond in the s
                     )
                 except Exception:
                     pass
+                t_api_start = time.perf_counter()
+                print(
+                    f"[LLM profile] ainvoke START  messages={len(history)}  (embedding helper)",
+                    flush=True,
+                )
                 processing_msg = await self.model.ainvoke(history)
+                api_wall_ms = (time.perf_counter() - t_api_start) * 1000
+                print(
+                    f"[LLM profile] ainvoke DONE   api_wall_ms={api_wall_ms:.2f}  (embedding helper)",
+                    flush=True,
+                )
                 response.content = processing_msg.content
                 yield processing_msg.content
                 # Append the "processing" message, merging with latest AI if possible.
@@ -724,7 +773,20 @@ Your response should be catered to the given Chat history, e.g. respond in the s
         except Exception:
             pass
 
+        # --- LLM backbone profile: API request (non-stream) ---
+        n_msgs = len(self.session_history)
+        t_api_start = time.perf_counter()
+        print(
+            f"[LLM profile] ainvoke START  messages={n_msgs}  (main dialogue)",
+            flush=True,
+        )
         response = await self._model_with_tools.ainvoke(self.session_history)
+        t_api_end = time.perf_counter()
+        api_ms = (t_api_end - t_api_start) * 1000
+        print(
+            f"[LLM profile] ainvoke DONE   api_wall_ms={api_ms:.2f}  (main dialogue)",
+            flush=True,
+        )
 
         tool_calls: List[ToolCall] = []
         try:
@@ -781,9 +843,25 @@ Your response should be catered to the given Chat history, e.g. respond in the s
             )
         except Exception:
             pass
+        # --- LLM backbone profile: API request (stream) ---
+        n_msgs = len(self.session_history)
+        t_api_start = time.perf_counter()
+        ttft_ms: Optional[float] = None
+        chunk_count = 0
+        print(
+            f"[LLM profile] astream START  messages={n_msgs}  (main dialogue)",
+            flush=True,
+        )
         response = self._model_with_tools.astream(self.session_history)
         gathered = None
         async for chunk in response:
+            chunk_count += 1
+            if ttft_ms is None:
+                ttft_ms = (time.perf_counter() - t_api_start) * 1000
+                print(
+                    f"[LLM profile] astream TTFT   ttft_ms={ttft_ms:.2f}  (first chunk)",
+                    flush=True,
+                )
             piece = self._filter_response(chunk.content)
             if not isinstance(piece, str):
                 piece = str(piece)
@@ -818,6 +896,12 @@ Your response should be catered to the given Chat history, e.g. respond in the s
                         tool_call, "raw_arguments", None
                     )
                     yield tool_call
+        t_api_end = time.perf_counter()
+        api_wall_ms = (t_api_end - t_api_start) * 1000
+        print(
+            f"[LLM profile] astream DONE   api_wall_ms={api_wall_ms:.2f}  chunks={chunk_count}  ttft_ms={ttft_ms}  (main dialogue)",
+            flush=True,
+        )
         tool_calls_seq = getattr(gathered, "tool_calls", []) if gathered else []
         if tool_calls_seq:
             pre_tool_call_response = ""

@@ -107,7 +107,7 @@ class ASRManager(Manager):
         # Semantic timeout
         self._semantic_timeout_task: Optional[asyncio.Task] = None
         self._semantic_timeout_seconds: float = float(
-            self.config.get("semantic_timeout_sec", 0.5)
+            self.config.get("semantic_timeout_sec", 0.2)
         )
         # Incomplete timeout (drop transcript after longer pause)
         self._incomplete_timeout_task: Optional[asyncio.Task] = None
@@ -755,11 +755,14 @@ class ASRManager(Manager):
             if audio_data is None:
                 audio_data = b""
 
+            t0 = time.perf_counter()
             current_text: str = await self.asr_model.async_recognize_stream(
                 audio_data, is_final=is_final
             )
+            dt_ms = (time.perf_counter() - t0) * 1000.0
             print(
-                f"[ASR] async_recognize_stream is_final={is_final} returned='{current_text}'",
+                f"[ASR profile] async_recognize_stream took_ms={dt_ms:.2f} "
+                f"is_final={is_final} bytes={len(audio_data)} returned='{current_text}'",
                 flush=True,
             )
             if audio_data:

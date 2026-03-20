@@ -21,6 +21,7 @@ Publishes `LatencyMetricsUpdated` for the OutputGateway to forward to clients.
 
 from __future__ import annotations
 
+import time
 from typing import Any, Optional
 
 from ..event_bus import EventBus
@@ -35,6 +36,11 @@ from ..events import (
     WebSocketMessageReceived,
     ClockSyncReceived,
     TurnTakingDetected,
+    TurnASRStartRequested,
+    TurnASREndRequested,
+    TurnLLMAgentStartRequested,
+    TurnTTSStartRequested,
+    TTSStarted,
 )
 from ..interfaces import EventListenerMixin, Manager
 from ...log_utils import logger
@@ -77,6 +83,71 @@ class LatencyManager(EventListenerMixin):
 
         # Prevent duplicate reports
         self._reported_for_turn: bool = False
+        # Verbose end-to-end profiling (print-based)
+        self._verbose_profile: bool = bool(self.config.get("verbose_profile", True))
+        self._turn_seq: int = 0
+        # Timeline marks for current turn (seconds)
+        self._marks: dict[str, float] = {}
+        self._mark_order: list[str] = []
+        self._extra: dict[str, Any] = {}
+
+    def _reset_turn_marks(self) -> None:
+        self._marks = {}
+        self._mark_order = []
+        self._extra = {}
+
+    def _mark(self, name: str, ts: float, **extra: Any) -> None:
+        """Record a timestamp mark for this turn (first write wins)."""
+        if name not in self._marks:
+            self._marks[name] = ts
+            self._mark_order.append(name)
+        # Always update extras (latest wins)
+        if extra:
+            self._extra.update(extra)
+
+        if not self._verbose_profile:
+            return
+
+        # Print single-line incremental trace
+        base = self._marks.get("vad_end") or self._marks.get("asr_final") or ts
+        rel_ms = (ts - base) * 1000.0
+        print(
+            f"[E2E profile] session={self.session_id} turn={self._turn_seq} "
+            f"mark={name} ts={ts:.6f} rel_ms={rel_ms:.2f} extra={extra or {}}",
+            flush=True,
+        )
+
+    def _print_turn_timeline(self) -> None:
+        """Print a detailed per-turn timeline (deltas + cumulative)."""
+        if not self._verbose_profile:
+            return
+        if not self._mark_order:
+            return
+
+        # Prefer vad_end as baseline; fallback to first mark
+        t0 = self._marks.get("vad_end") or self._marks[self._mark_order[0]]
+        prev_ts = None
+
+        print("\n" + "-" * 78, flush=True)
+        print(
+            f"[E2E profile] session={self.session_id} turn={self._turn_seq} timeline",
+            flush=True,
+        )
+        for name in self._mark_order:
+            ts = self._marks[name]
+            cum_ms = (ts - t0) * 1000.0
+            if prev_ts is None:
+                delta_ms = 0.0
+            else:
+                delta_ms = (ts - prev_ts) * 1000.0
+            print(
+                f"  - {name:20s}  +{delta_ms:8.2f} ms   cum={cum_ms:8.2f} ms   ts={ts:.6f}",
+                flush=True,
+            )
+            prev_ts = ts
+        if self._extra:
+            print(f"  extra: {self._extra}", flush=True)
+        print("-" * 78 + "\n", flush=True)
 
     def update_clock_offset(
         self, client_send_ts: float, server_recv_ts: float, client_recv_ts: float
@@ -114,6 +185,30 @@ class LatencyManager(EventListenerMixin):
             event.client_send_ts, event.server_recv_ts, event.client_recv_ts
         )
 
+    @Manager.event_handler(TurnASRStartRequested, priority=55)
+    async def _on_turn_asr_start_requested(self, event: TurnASRStartRequested) -> None:
+        self._mark("turn_asr_start_requested", event.timestamp)
+
+    @Manager.event_handler(TurnASREndRequested, priority=55)
+    async def _on_turn_asr_end_requested(self, event: TurnASREndRequested) -> None:
+        self._mark("turn_asr_end_requested", event.timestamp)
+
+    @Manager.event_handler(TurnLLMAgentStartRequested, priority=55)
+    async def _on_turn_llm_start_requested(self, event: TurnLLMAgentStartRequested) -> None:
+        self._mark(
+            "turn_llm_start_requested",
+            event.timestamp,
+            llm_text_len=len(getattr(event, "text", "") or ""),
+        )
+
+    @Manager.event_handler(TurnTTSStartRequested, priority=55)
+    async def _on_turn_tts_start_requested(self, event: TurnTTSStartRequested) -> None:
+        self._mark("turn_tts_start_requested", event.timestamp)
+
+    @Manager.event_handler(TTSStarted, priority=55)
+    async def _on_tts_started(self, event: TTSStarted) -> None:
+        self._mark("tts_started", event.timestamp)
+
     @Manager.event_handler(
         WebSocketMessageReceived,
         priority=60,
@@ -143,6 +238,8 @@ class LatencyManager(EventListenerMixin):
     @Manager.event_handler(VADSpeechStart, priority=50)
     async def _on_vad_start(self, event: VADSpeechStart) -> None:
         """Reset per-turn timing when VAD starts."""
+        self._turn_seq += 1
+        self._reset_turn_marks()
         self._vad_end_ts = None
         self._backend_vad_end_recv_ts = None
         self._asr_final_ts = None
@@ -151,33 +248,52 @@ class LatencyManager(EventListenerMixin):
         self._llm_sentence_ts = None
         self._tts_first_chunk_ts = None
         self._reported_for_turn = False
+        self._mark("vad_start", event.timestamp)
 
     @Manager.event_handler(VADSpeechEnd, priority=50)
     async def _on_vad_end(self, event: VADSpeechEnd) -> None:
         """Record backend VAD end timestamp (t1)."""
         self._vad_end_ts = event.timestamp
+        self._mark("vad_end", event.timestamp)
 
     @Manager.event_handler(ASRResultFinal, priority=50)
     async def _on_asr_final(self, event: ASRResultFinal) -> None:
         """Record ASR completion timestamp (t2)."""
         self._asr_final_ts = event.timestamp
+        self._mark(
+            "asr_final",
+            event.timestamp,
+            asr_turn_id=getattr(event, "turn_id", None),
+            asr_text_len=len(getattr(event, "text", "") or ""),
+            semantic_tag=getattr(event, "semantic_tag", None),
+        )
 
     @Manager.event_handler(TurnTakingDetected, priority=50)
     async def _on_turn_taking_detected(self, event: TurnTakingDetected) -> None:
         """Record turn-taking detection timestamp (t2.5)."""
         self._turn_taking_latency_ms = event.detected_latency_ms
+        self._mark(
+            "turn_taking_detected",
+            event.timestamp,
+            should_respond=getattr(event, "should_respond", None),
+            detected_latency_ms=getattr(event, "detected_latency_ms", None),
+            reason=getattr(event, "reason", None),
+            semantic_tag=getattr(event, "semantic_tag", None),
+        )
 
     @Manager.event_handler(LLMFirstChunk, priority=50)
     async def _on_llm_first_token(self, event: LLMFirstChunk) -> None:
         """Record LLM first token timestamp (t3)."""
         if self._llm_first_token_ts is None:
             self._llm_first_token_ts = event.timestamp
+            self._mark("llm_first_chunk", event.timestamp)
 
     @Manager.event_handler(LLMFirstSentence, priority=50)
     async def _on_llm_sentence_ready(self, event: LLMFirstSentence) -> None:
         """Record LLM sentence-ready timestamp (t4)."""
         if self._llm_sentence_ts is None:
             self._llm_sentence_ts = event.timestamp
+            self._mark("llm_first_sentence", event.timestamp)
 
     @Manager.event_handler(TTSChunkGenerated, priority=50)
     async def _on_tts_chunk_generated(self, event: TTSChunkGenerated) -> None:
@@ -188,6 +304,7 @@ class LatencyManager(EventListenerMixin):
         # Record TTS first chunk timestamp
         if self._tts_first_chunk_ts is None:
             self._tts_first_chunk_ts = event.timestamp
+            self._mark("tts_first_chunk", event.timestamp)
 
         # Compute latencies (milliseconds)
         network_latency = 0
@@ -244,6 +361,9 @@ class LatencyManager(EventListenerMixin):
 
         # Mark as reported for this turn
         self._reported_for_turn = True
+
+        # Print detailed timeline at the end of the turn (first TTS chunk)
+        self._print_turn_timeline()
 
         # Publish metrics event
         metrics_evt = LatencyMetricsUpdated(
