@@ -1158,9 +1158,7 @@ function createConversation(sim_gen_or_opts = false) {
     const SIM_GEN = (typeof sim_gen_or_opts === 'boolean')
         ? !!sim_gen_or_opts
         : !!(sim_gen_or_opts?.sim_gen ?? sim_gen_or_opts?.simGen ?? false);
-    const PURE_FRONTEND = (typeof sim_gen_or_opts === 'object' && sim_gen_or_opts !== null)
-        ? !!(sim_gen_or_opts.pure_frontend ?? sim_gen_or_opts.pureFrontend ?? false)
-        : false;
+    const PURE_FRONTEND = true;
     // Helper vars
     let lastClientVadStartTs = null;
     let waitingFirstUpdateResp = false;
