@@ -13,13 +13,15 @@ from ..interfaces import VAD
 class SileroVAD(VAD):
     def __init__(self, threshold: float = 0.5) -> None:
         # load jit model from torch hub
+        print("loading SileroVAD model")
         model, _ = torch.hub.load(
-            repo_or_dir="snakers4/silero-vad", model="silero_vad", trust_repo=True
+            repo_or_dir="/root/.cache/torch/hub/snakers4_silero-vad_master", model="silero_vad", trust_repo=True, source="local"
         )
         self._model = model
 
         self.threshold = threshold
         self.window_samples = 512
+        print("SileroVAD initialized")
 
     def is_speech(self, frame: bytes) -> bool:
         # int16 PCM ➜ float32 tensor

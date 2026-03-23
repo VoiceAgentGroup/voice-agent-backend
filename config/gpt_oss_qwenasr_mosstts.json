@@ -11,7 +11,9 @@
             }
         }
     },
-    "vad": {},
+    "vad": {
+        "type": "SileroVAD"
+    },
     "asr": {
         "type": "Qwen3ASR",
         "params": {
