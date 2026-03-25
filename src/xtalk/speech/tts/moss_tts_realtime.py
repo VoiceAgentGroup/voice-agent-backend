@@ -34,14 +34,23 @@ class _LiveSessionState:
 class MossTTSRealtime(TTS):
     """
     HTTP-based MOSS realtime TTS adapter.
-    Uses the same split-session call pattern as `tts_client.py`:
-    `/tts/session/start` -> `/tts/session/{id}/audio` -> `/tts/session/push` -> `/tts/session/close`.
 
-    Backend returns 24 kHz PCM and this adapter resamples it to the configured
-    output sample rate (48 kHz by default).
+    Session lifecycle
+    -----------------
+    A single ``_server_session_id`` (UUID) is created once per instance and
+    reused for every streaming turn.  This avoids spawning a new server-side
+    worker thread on every turn.
 
-    Supports voice switching via `voices` (list of {"name", "path"}) for both
-    frontend UI and LLM set_voice tool.
+    * ``begin_streaming_turn()``  – calls ``/tts/session/start`` with
+      ``new_turn=True``; the server atomically aborts any in-flight turn and
+      starts a fresh one without recreating the session.
+    * ``abort_streaming_turn()``  – calls ``/tts/session/abort`` (fast
+      interrupt); the server session is kept alive for the next turn.
+    * ``close_server_session()``  – shuts the server session down permanently;
+      call this when the instance will no longer be used.
+
+    ``synthesize_stream()`` / ``synthesize()`` use their own ephemeral
+    per-call sessions and are unaffected by the persistent session above.
     """
 
     DEFAULT_URL = "http://127.0.0.1:8083"
@@ -53,6 +62,8 @@ class MossTTSRealtime(TTS):
     DEFAULT_PUSH_DELAY_SECONDS = 0.0
 
     def clone(self) -> "MossTTSRealtime":
+        # Each clone gets a fresh _server_session_id via __init__ so clones
+        # never share a server-side session with the original instance.
         return MossTTSRealtime(
             url=self.url,
             user_text=self.user_text,
@@ -109,6 +120,10 @@ class MossTTSRealtime(TTS):
             extra_headers.copy() if extra_headers else {}
         )
         self._turn_taking_flag = True
+        # Persistent server-side session identifier.  Reused across turns so
+        # the server worker thread is not recreated on every begin_streaming_turn().
+        # close_server_session() (or __del__) must be called for final cleanup.
+        self._server_session_id: str = str(uuid.uuid4())
         self._session_lock = threading.RLock()
         self._live_session: _LiveSessionState | None = None
 
@@ -185,6 +200,22 @@ class MossTTSRealtime(TTS):
     def _close_session(self, session_id: str, timeout: tuple[float, float]) -> None:
         resp = requests.post(
             self._endpoint("/tts/session/close"),
+            json={"session_id": session_id},
+            headers=self._extra_headers or None,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+
+    def _abort_session_http(self, session_id: str, timeout: tuple[float, float]) -> None:
+        """Call the server's /tts/session/abort endpoint.
+
+        This immediately sets the server-side stop_event so any ongoing
+        generation loop exits on its next iteration, then queues an 'abort'
+        command that closes the codec context and sends EOF to the audio
+        stream.  The server session (worker thread) is kept alive.
+        """
+        resp = requests.post(
+            self._endpoint("/tts/session/abort"),
             json={"session_id": session_id},
             headers=self._extra_headers or None,
             timeout=timeout,
@@ -271,10 +302,34 @@ class MossTTSRealtime(TTS):
             session.audio_queue.put(None)
 
     def begin_streaming_turn(self) -> None:
+        """Start a new streaming turn, interrupting any previous one.
+
+        The persistent ``_server_session_id`` is reused so the server worker
+        thread is not recreated.  Passing ``new_turn=True`` in the start
+        payload causes the server to atomically abort the old turn (if any)
+        and begin the new one.
+
+        Local state: the old ``_LiveSessionState`` is invalidated so that the
+        asyncio consumer (``async_iter_streaming_audio``) unblocks quickly
+        when the server sends EOF to the old audio stream.
+        """
         timeout = (self._connect_timeout, self._read_timeout)
         with self._session_lock:
-            self.abort_streaming_turn()
-            session = _LiveSessionState(session_id=str(uuid.uuid4()))
+            # Invalidate the old local session immediately so the asyncio task
+            # stops reading from it as soon as the server sends EOF.
+            old_session = self._live_session
+            if old_session is not None and not old_session.closed:
+                old_session.closed = True
+                # Unblock any thread waiting on the old audio queue right now;
+                # the server will also send EOF but this is belt-and-suspenders.
+                try:
+                    old_session.audio_queue.put_nowait(None)
+                except Exception:
+                    pass
+
+            # Reuse the persistent server session.  new_turn=True in the
+            # payload triggers the server-side abort+restart atomically.
+            session = _LiveSessionState(session_id=self._server_session_id)
             self._start_session(session.session_id, timeout)
             session.audio_thread = threading.Thread(
                 target=self._audio_reader_worker,
@@ -347,24 +402,76 @@ class MossTTSRealtime(TTS):
                     pass
 
     def abort_streaming_turn(self) -> None:
-        session = self._live_session
-        if session is None:
-            return
-        self._live_session = None
-        if session.closed:
-            return
-        session.closed = True
+        """Interrupt the current streaming turn as fast as possible.
+
+        Calls ``/tts/session/abort`` on the server so the server-side
+        stop_event is set immediately — the generation loop exits on its next
+        iteration and an EOF sentinel is pushed to the HTTP audio stream.
+
+        The server session (worker thread) is intentionally *kept alive* so
+        the next ``begin_streaming_turn()`` can reuse it without the overhead
+        of creating a new worker.  Call ``close_server_session()`` when the
+        instance itself is being torn down.
+
+        Also unblocks the local ``audio_queue`` so any asyncio consumer that
+        is blocked in ``run_in_executor`` returns immediately without waiting
+        for the network.
+        """
+        with self._session_lock:
+            session = self._live_session
+            if session is None:
+                return
+            self._live_session = None
+            if session.closed:
+                return
+            session.closed = True
+
         timeout = (self._connect_timeout, self._read_timeout)
+        # Fast server-side interrupt (keeps server session alive).
         try:
-            self._close_session(session.session_id, timeout)
+            self._abort_session_http(self._server_session_id, timeout)
         except Exception:
             pass
+        # Immediately unblock any thread/coroutine waiting on the local queue.
         try:
             session.audio_queue.put_nowait(None)
         except Exception:
             pass
+        # Give the audio reader thread a short window to notice the EOF; we do
+        # NOT join for the full read_timeout since that would defeat the purpose
+        # of fast interruption.
         if session.audio_thread is not None and session.audio_thread.is_alive():
-            session.audio_thread.join(timeout=1.0)
+            session.audio_thread.join(timeout=0.3)
+
+    def close_server_session(self) -> None:
+        """Permanently shut down the server-side session.
+
+        Should be called when the ``MossTTSRealtime`` instance will no longer
+        be used (e.g., in ``TTSManager.shutdown()`` or when the pipeline is
+        torn down).  After this call, ``begin_streaming_turn()`` will fail
+        because the server session no longer exists.
+        """
+        with self._session_lock:
+            old_session = self._live_session
+            if old_session is not None and not old_session.closed:
+                old_session.closed = True
+                try:
+                    old_session.audio_queue.put_nowait(None)
+                except Exception:
+                    pass
+            self._live_session = None
+
+        timeout = (self._connect_timeout, self._read_timeout)
+        try:
+            self._close_session(self._server_session_id, timeout)
+        except Exception:
+            pass
+
+    def __del__(self) -> None:
+        try:
+            self.close_server_session()
+        except Exception:
+            pass
 
     @staticmethod
     def _pcm_s16le_to_float32(pcm_bytes: bytes) -> np.ndarray:

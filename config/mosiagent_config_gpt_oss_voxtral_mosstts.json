@@ -59,17 +59,6 @@
             "read_timeout": 600.0
         }
     },
-    "_comment_thought_rewriter": "Generates internal thoughts/reasoning summary",
-    "thought_rewriter": {
-        "type": "DefaultThoughtRewriter",
-        "params": {
-            "model": {
-                "api_key": "sk-5e0a7682be5e4835835e0c3e9e597095",
-                "model": "qwen-plus",
-                "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1"
-            }
-        }
-    },
     "_comment_embeddings": "For RAG/document retrieval (upload docs via /api/upload)",
     "embeddings": {
         "type": "OpenAIEmbeddings",

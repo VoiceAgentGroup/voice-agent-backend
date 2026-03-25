@@ -1,0 +1,67 @@
+{
+    "service_config": {
+        "turn_detection_enabled": true,
+        "turn_detection": {
+            "api_url": "http://localhost:30002/v1/chat/completions",
+            "model": "qwen3-1.7b",
+            "extra_body": {
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            }
+        }
+    },
+    "asr": {
+        "type": "VoxtralASR",
+        "params": {
+            "url": "ws://localhost:8056/v1/realtime",
+            "model": "local/Voxtral-Mini-4B-Realtime-2602",
+            "api_key": "EMPTY",
+            "request_timeout": 30.0
+        }
+    },
+    "llm_agent": {
+        "type": "DefaultAgent",
+        "params": {
+            "model": {
+                "api_key": "shit",
+                "model": "local/gpt-oss-20b",
+                "base_url": "http://127.0.0.1:8000/v1",
+                "extra_body": {
+                    "enable_search": true,
+                    "reasoning_effort": "low",
+                    "include_reasoning": false
+                }
+            },
+            "voice_names": [
+                "Simo",
+                "Simomo"
+            ]
+        }
+    },
+    "tts": {
+        "type": "IndexTTS",
+        "params": {
+            "port": 6006,
+            "voices": [
+                {
+                    "name": "yliu",
+                    "path": "/root/xtalk-dev/audio/yliu.wav"
+                },
+                {
+                    "name": "xjzhao",
+                    "path": "/root/xtalk-dev/audio/xjzhao.wav"
+                }
+            ]
+        }
+    },
+    "_comment_embeddings": "For RAG/document retrieval (upload docs via /api/upload)",
+    "embeddings": {
+        "type": "OpenAIEmbeddings",
+        "params": {
+            "api_key": "sk-5e0a7682be5e4835835e0c3e9e597095",
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "model": "text-embedding-v3"
+        }
+    }
+}
