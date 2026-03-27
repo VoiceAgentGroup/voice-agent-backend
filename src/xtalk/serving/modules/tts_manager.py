@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import asyncio
+import functools
 from typing import Optional, NamedTuple, Any
 
 from ...log_utils import logger
@@ -134,7 +135,11 @@ class TTSManager(Manager):
             begin_fn = getattr(tts_model, "begin_streaming_turn", None)
             if callable(begin_fn):
                 try:
-                    begin_fn()
+                    # begin_streaming_turn() calls /tts/session/start (HTTP POST)
+                    # and starts a reader thread — run in executor to avoid
+                    # blocking the asyncio event loop.
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(None, begin_fn)
                 except Exception as e:
                     logger.error(
                         "Failed to begin incremental TTS turn - session: %s, error: %s",
@@ -236,7 +241,11 @@ class TTSManager(Manager):
         abort_fn = getattr(tts_model, "abort_streaming_turn", None)
         if callable(abort_fn):
             try:
-                abort_fn()
+                # abort_streaming_turn() makes blocking HTTP calls and may join
+                # a thread (up to 0.3 s).  Run in executor to avoid blocking the
+                # asyncio event loop.
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(None, abort_fn)
             except Exception as e:
                 logger.warning("Failed to abort incremental TTS turn: %s", e)
 
@@ -462,7 +471,15 @@ class TTSManager(Manager):
             append_fn = getattr(tts_model, "append_streaming_text", None)
             if callable(append_fn):
                 try:
-                    append_fn(text, is_final=final)
+                    # append_streaming_text() makes one or more synchronous
+                    # HTTP POST requests to /tts/session/push (one per
+                    # delta_chunk_chars characters).  Run in executor so these
+                    # blocking network calls do not freeze the asyncio event loop
+                    # — critical because this is called for every LLM token.
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(
+                        None, functools.partial(append_fn, text, is_final=final)
+                    )
                 except Exception as e:
                     logger.error(
                         "Incremental TTS text push failed: %s - session: %s",

@@ -308,11 +308,13 @@ class LatencyMetricsUpdated(BaseEvent):
 
     TYPE: ClassVar[str] = "metrics.latency_updated"
     network_latency_ms: int = 0  # VAD start → backend receives first frame
-    asr_latency_ms: int = 0  # First frame → ASR final result
+    asr_latency_ms: int = 0  # VAD end → ASR final result
     turn_taking_latency_ms: int = 0  # ASR final → turn-taking detection result
     llm_first_token_ms: int = 0  # ASR done → LLM first token
     llm_sentence_ms: int = 0  # ASR done → first synthesizable sentence
-    tts_first_chunk_ms: int = 0  # LLM sentence done → first TTS chunk
+    tts_first_chunk_ms: int = 0  # TTSStarted → first TTS audio chunk (includes sentence wait + synthesis)
+    tts_synthesis_ms: int = 0   # LLM first sentence ready → first TTS audio chunk (synthesis only)
+    e2e_latency_ms: int = 0     # VAD end → first TTS audio chunk generated (backend-side e2e)
 
 
 # ==================== Mediator (Turn Taking) Events ====================

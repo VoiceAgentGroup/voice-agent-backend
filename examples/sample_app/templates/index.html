@@ -295,7 +295,8 @@
                 <div>ASR: <span id="latency-asr">--</span> ms</div>
                 <div>LLM first token: <span id="latency-llm-token">--</span> ms</div>
                 <div>LLM sentence: <span id="latency-llm-sentence">--</span> ms</div>
-                <div>TTS first chunk: <span id="latency-tts">--</span> ms</div>
+                <div>TTS (start→audio): <span id="latency-tts">--</span> ms</div>
+                <div>TTS synthesis: <span id="latency-tts-synth">--</span> ms</div>
                 <div>End to end: <span id="latency-e2e">--</span> ms</div>
                 <div>Speaker: <span id="speaker-id">--</span></div>
                 <span id="streaming-state">--</span>
@@ -389,6 +390,7 @@
         const $latLLMToken = document.getElementById('latency-llm-token');
         const $latLLMSentence = document.getElementById('latency-llm-sentence');
         const $latTTS = document.getElementById('latency-tts');
+        const $latTTSSynth = document.getElementById('latency-tts-synth');
         const $latE2E = document.getElementById('latency-e2e');
         const $streamingState = document.getElementById('streaming-state');
         const $speakerId = document.getElementById('speaker-id');
@@ -918,7 +920,8 @@
             $latLLMToken.textContent = state.latency.llmFirstToken ?? '--';
             $latLLMSentence.textContent = state.latency.llmSentence ?? '--';
             $latTTS.textContent = state.latency.ttsFirstChunk ?? '--';
-            $latE2E.textContent = state.latency.asr + state.latency.llmSentence + state.latency.ttsFirstChunk ?? '--';
+            $latTTSSynth.textContent = state.latency.ttsSynthesis ?? '--';
+            $latE2E.textContent = state.latency.e2e || (state.latency.asr + state.latency.llmSentence + state.latency.ttsSynthesis) || '--';
 
             $messages.innerHTML = '';
             for (const m of state.messages) {

@@ -117,9 +117,8 @@ function createAudioSession(onIncomingJson, opts = false) {
     // Audio context local sample rate
     const LOCAL_SAMPLE_RATE = 44100;
 
-    // VAD params
+    // VAD fallback threshold (used only as FrameProcessor config; dynamic VAD overrides at runtime)
     const NEGATIVE_SPEECH_THRESHOLD = 0.2;
-    const NEGATIVE_FRAMES_BEFORE_END = 50;
 
     // AudioContext helper and streaming resampler state
     function ensureAudioCtx() {
@@ -275,13 +274,9 @@ function createAudioSession(onIncomingJson, opts = false) {
     async function initVAD() {
         // Lazily load ORT/VAD (moved here from HTML)
         await ensureOrtVad();
-        // Counter for consecutive non-speech frames (enabled at SpeechStart, disabled/reset after triggering)
-        let negEndCounterEnabled = false;
-        let negEndCounter = 0;
-
-        // Check VAD lib (if still missing it's likely a network/CDN failure)
-        if (!window.vad || !window.vad.FrameProcessor) {
-            throw new Error('VAD library not available after ensureOrtVad(). Check network/CDN access.');
+        // Check ORT availability (FrameProcessor no longer used; only ort is required)
+        if (!window.ort || !window.ort.InferenceSession) {
+            throw new Error('onnxruntime-web not available after ensureOrtVad(). Check network/CDN access.');
         }
 
         function sendFrame(frame) {
@@ -481,73 +476,93 @@ function createAudioSession(onIncomingJson, opts = false) {
 
         // Frame size for V5 model
         const frameSamples = 512;
-        const msPerFrame = frameSamples / 16; // 16kHz sample rate
+        const msPerFrame = frameSamples / 16; // 32 ms per frame at 16 kHz
 
+        // ── Dynamic threshold state ───────────────────────────────────────────
+        // During silence we collect the Silero VAD probability of each frame into
+        // a rolling window, then derive thresholds from the 90th-percentile noise
+        // ceiling.  In a quiet room the ceiling is near 0, so thresholds stay low;
+        // in a noisy environment the ceiling rises and thresholds follow.
+        const NOISE_HISTORY_MAX = 250; // ~8 s of non-speech frames (32 ms each)
+        const noiseHistory = [];
+        let dynPosThreshold = 0.80;   // speech-start threshold (updated dynamically)
+        let dynNegThreshold = 0.20;   // speech-end   threshold (updated dynamically)
 
-        // Create FrameProcessor
-        const frameProcessor = new window.vad.FrameProcessor(
-            modelProcess,
-            modelReset,
-            {
-                positiveSpeechThreshold: 0.8,
-                negativeSpeechThreshold: NEGATIVE_SPEECH_THRESHOLD,
-                preSpeechPadMs: 30,
-                redemptionMs: 500,
-                minSpeechMs: 250,
-                submitUserSpeechOnPause: false
-            },
-            msPerFrame
-        );
+        function updateNoiseFloor(prob) {
+            noiseHistory.push(prob);
+            if (noiseHistory.length > NOISE_HISTORY_MAX) noiseHistory.shift();
+            if (noiseHistory.length < 30) return; // need warmup samples
 
-        // Handle frame processor events
-        const handleFrameProcessorEvent = (ev) => {
-            switch (ev.msg) {
-                case window.vad.Message.FrameProcessed:
-                    const frame = ev.frame; // Original frame from input
-                    // Use consecutive notSpeech samples to trigger early speech end
-                    if (negEndCounterEnabled) {
-                        const ns = Number(ev?.probs?.notSpeech ?? 0);
-                        const nsHigh = ns > (1 - NEGATIVE_SPEECH_THRESHOLD);
-                        negEndCounter = nsHigh ? (negEndCounter + 1) : 0;
-                        if (negEndCounter > NEGATIVE_FRAMES_BEFORE_END) {
-                            // Trigger speech end and disable/reset the counter
-                            onSpeechEnd();
-                            negEndCounterEnabled = false;
-                            negEndCounter = 0;
-                        }
-                    }
-                    // const enhancedFrame = lastEnhancedFrame || frame; // Use enhanced frame if available
+            // 90th-percentile → robust noise ceiling even with occasional loud events
+            const sorted = noiseHistory.slice().sort((a, b) => a - b);
+            const noiseCeiling = sorted[Math.floor(sorted.length * 0.90)];
 
-                    // Only send frames to the backend when not muted
-                    if (!micMuted) {
-                        sendFrame(frame);
-                    }
-                    break;
+            // pos = ceiling + 0.30, clamped [0.50, 0.92]
+            // neg = ceiling + 0.08, clamped [0.10, 0.45]
+            dynPosThreshold = Math.min(0.92, Math.max(0.50, noiseCeiling + 0.30));
+            dynNegThreshold = Math.min(0.45, Math.max(0.10, noiseCeiling + 0.08));
+        }
 
-                case window.vad.Message.SpeechStart:
-                    // Pause TTS on barge-in unless in simultaneous generation mode
-                    if (!simGen) {
-                        pauseTTSPlayback();
-                    }
+        // ── VAD finite-state machine ──────────────────────────────────────────
+        const MIN_SPEECH_FRAMES = Math.ceil(250 / msPerFrame);   // ~8 frames
+        const REDEMPTION_FRAMES = Math.ceil(600 / msPerFrame);   // ~19 frames
+        const PRE_PAD_FRAMES    = Math.ceil(150 / msPerFrame);   //  ~5 frames
 
-                    // Enable the negative sample counter when speech starts
-                    negEndCounterEnabled = true;
-                    negEndCounter = 0;
+        let vadSpeaking       = false;
+        let speechFrameCount  = 0;
+        let consecutiveNeg    = 0;
+        const framePreBuffer  = []; // pre-speech padding
 
-                    // Notify server
+        async function dynamicVADProcess(frame) {
+            // Maintain pre-speech padding buffer (always, regardless of speech state)
+            framePreBuffer.push(frame);
+            if (framePreBuffer.length > PRE_PAD_FRAMES) framePreBuffer.shift();
+
+            const { isSpeech } = await modelProcess(frame);
+
+            if (!vadSpeaking) {
+                // Calibrate noise floor while silent
+                updateNoiseFloor(isSpeech);
+
+                if (isSpeech >= dynPosThreshold) {
+                    // Speech onset detected
+                    vadSpeaking      = true;
+                    speechFrameCount = 1;
+                    consecutiveNeg   = 0;
+
+                    if (!simGen) pauseTTSPlayback();
                     const nowTs = Date.now();
-                    sendJson({ action: "vad_speech_start", timestamp: nowTs });
+                    sendJson({ action: 'vad_speech_start', timestamp: nowTs });
                     onIncomingJson({ action: 'client_vad_speech_start', data: { timestamp: nowTs } });
-                    break;
 
-                case window.vad.Message.SpeechEnd:
-                    // Disable/reset the counter when VAD reports speech end
-                    negEndCounterEnabled = false;
-                    negEndCounter = 0;
+                    // Send pre-buffered frames as padding (exclude the current one sent below)
+                    if (!micMuted) {
+                        for (const pf of framePreBuffer.slice(0, -1)) sendFrame(pf);
+                    }
+                }
+            } else {
+                speechFrameCount++;
+
+                if (isSpeech < dynNegThreshold) {
+                    consecutiveNeg++;
+                } else {
+                    consecutiveNeg = 0;
+                }
+
+                if (consecutiveNeg >= REDEMPTION_FRAMES) {
+                    // Enough consecutive silence → end of speech
+                    vadSpeaking      = false;
+                    consecutiveNeg   = 0;
+                    speechFrameCount = 0;
                     onSpeechEnd();
-                    break;
+                    return; // do not forward the trailing silence frame
+                }
             }
-        };
+
+            if (vadSpeaking && !micMuted) {
+                sendFrame(frame);
+            }
+        }
 
         // Get microphone stream
         // TODO: add another input stream for ASR with echoCancellation and noiceSuppression?
@@ -588,7 +603,7 @@ function createAudioSession(onIncomingJson, opts = false) {
             while (frameQueue.length > 0) {
                 const frame = frameQueue.shift();
                 try {
-                    await frameProcessor.process(frame, handleFrameProcessorEvent);
+                    await dynamicVADProcess(frame);
                 } catch (error) {
                     console.error('Error processing audio frame:', error);
                 }
@@ -613,25 +628,18 @@ function createAudioSession(onIncomingJson, opts = false) {
         workletNode.connect(silentGain);
         silentGain.connect(audioContext.destination);
 
-        // Start frame processor
-        frameProcessor.resume();
-
         // Store VAD instance
         vad = {
             stream,
             audioContext,
             sourceNode,
             workletNode,
-            frameProcessor,
-            // Mute toggle: pause/resume VAD and discard frames while muted
             setMuted(flag) {
                 micMuted = !!flag;
             },
             async stop() {
                 // Clear pending frames before stopping
                 frameQueue.length = 0;
-
-                frameProcessor.pause();
                 workletNode.disconnect();
                 sourceNode.disconnect();
                 stream.getTracks().forEach(track => track.stop());
@@ -1180,7 +1188,9 @@ function createConversation(sim_gen_or_opts = false) {
         asr: 0,
         llmFirstToken: 0,
         llmSentence: 0,
-        ttsFirstChunk: 0,
+        ttsFirstChunk: 0,   // TTSStarted → first audio chunk (full TTS overhead)
+        ttsSynthesis: 0,    // LLM first sentence → first audio chunk (synthesis only)
+        e2e: 0,             // VAD end → first TTS audio chunk (backend e2e)
     });
     const rawState = {
         queued: false,
@@ -1533,6 +1543,8 @@ function createConversation(sim_gen_or_opts = false) {
                     llmFirstToken: Number(data.llm_first_token_ms) || 0,
                     llmSentence: Number(data.llm_sentence_ms) || 0,
                     ttsFirstChunk: Number(data.tts_first_chunk_ms) || 0,
+                    ttsSynthesis: Number(data.tts_synthesis_ms) || 0,
+                    e2e: Number(data.e2e_latency_ms) || 0,
                 });
                 break;
             }

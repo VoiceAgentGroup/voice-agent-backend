@@ -533,9 +533,15 @@ class OutputGateway(EventListenerMixin):
                             getattr(event, "llm_first_token_ms", 0)
                         ),
                         "llm_sentence_ms": int(getattr(event, "llm_sentence_ms", 0)),
+                        # tts_first_chunk_ms: TTSStarted → first audio chunk (full TTS overhead)
                         "tts_first_chunk_ms": int(
                             getattr(event, "tts_first_chunk_ms", 0)
                         ),
+                        # tts_synthesis_ms: LLM first sentence → first audio chunk (synthesis only)
+                        "tts_synthesis_ms": int(
+                            getattr(event, "tts_synthesis_ms", 0)
+                        ),
+                        # e2e_latency_ms: VAD end → first TTS audio chunk (backend-side e2e)
                         "e2e_latency_ms": int(getattr(event, "e2e_latency_ms", 0)),
                     },
                     event,

@@ -72,6 +72,7 @@ class LatencyManager(EventListenerMixin):
         self._turn_taking_latency_ms: Optional[int] = None  # t2.5 (turn-taking detection)
         self._llm_first_token_ts: Optional[float] = None  # t3
         self._llm_sentence_ts: Optional[float] = None  # t4
+        self._tts_started_ts: Optional[float] = None   # t4.5: TTSStarted (TTS session open)
         self._tts_first_chunk_ts: Optional[float] = None  # t5
 
         # Clock sync state
@@ -207,6 +208,9 @@ class LatencyManager(EventListenerMixin):
 
     @Manager.event_handler(TTSStarted, priority=55)
     async def _on_tts_started(self, event: TTSStarted) -> None:
+        # Record only the first TTSStarted per turn (ignore subsequent ones from paused/resumed)
+        if self._tts_started_ts is None:
+            self._tts_started_ts = event.timestamp
         self._mark("tts_started", event.timestamp)
 
     @Manager.event_handler(
@@ -246,6 +250,7 @@ class LatencyManager(EventListenerMixin):
         self._turn_taking_latency_ms = None
         self._llm_first_token_ts = None
         self._llm_sentence_ts = None
+        self._tts_started_ts = None
         self._tts_first_chunk_ts = None
         self._reported_for_turn = False
         self._mark("vad_start", event.timestamp)
@@ -313,50 +318,62 @@ class LatencyManager(EventListenerMixin):
         turn_taking_latency = 0
         llm_sentence = 0
         tts_first_chunk = 0
+        tts_synthesis = 0
         e2e_latency = 0
 
         # 1. Network latency: backend VAD start - frontend VAD start (offset corrected)
         if self._frontend_vad_start_ts and self._backend_vad_start_ts:
-            # Raw measurement (contains offset)
             raw_latency = (
                 self._backend_vad_start_ts - self._frontend_vad_start_ts
             ) * 1000.0
-
-            # Adjust when offset is known
             if self._clock_offset is not None:
-                # Corrected = measured latency - offset
                 corrected_latency = raw_latency - (self._clock_offset * 1000.0)
                 network_latency = int(max(0.0, corrected_latency))
             else:
                 network_latency = int(max(0.0, raw_latency))
 
-        # 2. ASR latency: t2 - t1
+        # 2. ASR latency: VAD end → ASR final
         vad_end_ts = self._backend_vad_end_recv_ts or self._vad_end_ts
         if vad_end_ts and self._asr_final_ts:
             asr_latency = int(
                 max(0.0, (self._asr_final_ts - vad_end_ts) * 1000.0)
             )
 
-        # 2.5. Turn-taking detection latency: t2.5 - t2
+        # 2.5. Turn-taking detection latency
         if self._asr_final_ts and self._turn_taking_latency_ms:
             turn_taking_latency = self._turn_taking_latency_ms
 
-        # 3. LLM first-token latency: t3 - t2
+        # 3. LLM first-token latency: ASR final → LLM first token
         if self._asr_final_ts and self._llm_first_token_ts:
             llm_first_token = int(
                 max(0.0, (self._llm_first_token_ts - self._asr_final_ts) * 1000.0)
             )
 
-        # 4. LLM sentence latency: t4 - t3
+        # 4. LLM sentence latency: ASR final → first synthesizable sentence
         if self._asr_final_ts and self._llm_sentence_ts:
             llm_sentence = int(
                 max(0.0, (self._llm_sentence_ts - self._asr_final_ts) * 1000.0)
             )
 
-        # 5. TTS first-chunk latency: t5 - t4
-        if self._llm_sentence_ts and self._tts_first_chunk_ts:
+        # 5. TTS first-chunk latency: TTSStarted → first audio chunk
+        #    This captures the full TTS overhead the user experiences after receiving
+        #    the "start_tts" signal, including waiting for LLM to finish the first
+        #    sentence plus the actual synthesis time.
+        if self._tts_started_ts and self._tts_first_chunk_ts:
             tts_first_chunk = int(
+                max(0.0, (self._tts_first_chunk_ts - self._tts_started_ts) * 1000.0)
+            )
+
+        # 5b. TTS synthesis latency (breakdown): sentence ready → first audio chunk
+        if self._llm_sentence_ts and self._tts_first_chunk_ts:
+            tts_synthesis = int(
                 max(0.0, (self._tts_first_chunk_ts - self._llm_sentence_ts) * 1000.0)
+            )
+
+        # 6. End-to-end latency: VAD end → first TTS audio chunk generated (backend)
+        if vad_end_ts and self._tts_first_chunk_ts:
+            e2e_latency = int(
+                max(0.0, (self._tts_first_chunk_ts - vad_end_ts) * 1000.0)
             )
 
         # Mark as reported for this turn
@@ -374,6 +391,8 @@ class LatencyManager(EventListenerMixin):
             llm_first_token_ms=llm_first_token,
             llm_sentence_ms=llm_sentence,
             tts_first_chunk_ms=tts_first_chunk,
+            tts_synthesis_ms=tts_synthesis,
+            e2e_latency_ms=e2e_latency,
         )
         await self.event_bus.publish(metrics_evt)
 
