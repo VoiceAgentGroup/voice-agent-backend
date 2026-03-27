@@ -434,7 +434,8 @@ class LLMAgentManager(Manager):
                 error_msg = action.get("error", thought) if action else thought
                 feedback_msg = f"[GUI Agent 通知] 任务#{task_id} 执行失败: {error_msg}"
             elif response_type == "canceled":
-                feedback_msg = f"[GUI Agent 通知] 任务#{task_id} 已取消: {thought or '任务被取消'}"
+                # feedback_msg = f"[GUI Agent 通知] 任务#{task_id} 已取消: {thought or '任务被取消'}"
+                feedback_msg = None
             elif response_type == "take_over":
                 # User assistance needed
                 feedback_msg = f"[GUI Agent 通知] 任务#{task_id} 需要用户协助: {thought}"
@@ -443,7 +444,8 @@ class LLMAgentManager(Manager):
                 return
 
         # Trigger LLM to respond to the user (voice response)
-        await self._inject_gui_feedback_and_respond(feedback_msg)
+        if feedback_msg:
+            await self._inject_gui_feedback_and_respond(feedback_msg)
 
     async def _inject_gui_feedback_and_respond(self, feedback_msg: str) -> None:
         """Inject GUI agent feedback into conversation and trigger LLM response.

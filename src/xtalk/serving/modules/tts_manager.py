@@ -114,19 +114,46 @@ class TTSManager(Manager):
     @Manager.event_handler(TurnTTSStartRequested, priority=100)
     async def _handle_turn_tts_start(self, event: TurnTTSStartRequested) -> None:
         """Handle mediator request to start TTS generation."""
-        # Always use segment queue: start only initializes, text arrives via append
-        segments_queue = self._ensure_segments_queue()
-        # Start consumer if not already running
-        if not self._segments_task or self._segments_task.done():
-            # Reset state before starting
-            await self.reset_tts()
-            # Mark that the next sentence belongs to a new LLM turn
-            self._is_new_turn_for_tts = True
-            await self._publish_tts_started()
+        # If previous turn is still running, emit stop signal before restart.
+        if self._segments_task and not self._segments_task.done():
+            await self.event_bus.publish(TTSStopped(session_id=self.session_id))
 
-            # Start downstream consumer and upstream producer
-            await self._start_consumer()
-            self._segments_task = asyncio.create_task(self._segments_producer_loop())
+        # Always perform a full reset to ensure old producer/audio state is gone.
+        await self.reset_tts()
+        # Mark that the next sentence belongs to a new LLM turn.
+        self._is_new_turn_for_tts = True
+
+        # For incremental streaming TTS, call begin_streaming_turn() eagerly here
+        # so the server-side session is set up as early as possible.  Doing this
+        # before the first text chunk arrives hides the server-side setup latency
+        # (prompt-audio encoding, TTS session initialization) behind LLM streaming.
+        # It also means _segments_producer_loop never blocks on begin_fn(), which
+        # previously caused _segments_task cancellation to be delayed.
+        tts_model = self.pipeline.get_tts_model()
+        if getattr(tts_model, "supports_incremental_streaming", False):
+            begin_fn = getattr(tts_model, "begin_streaming_turn", None)
+            if callable(begin_fn):
+                try:
+                    begin_fn()
+                except Exception as e:
+                    logger.error(
+                        "Failed to begin incremental TTS turn - session: %s, error: %s",
+                        self.session_id,
+                        e,
+                    )
+                    await self._publish_error("tts_generation_error", str(e))
+                    return
+                self._incremental_tts_audio_task = asyncio.create_task(
+                    self._pump_incremental_tts_audio(tts_model)
+                )
+
+        await self._publish_tts_started()
+
+        # Start downstream consumer and upstream producer.
+        self._ensure_segments_queue()
+        await self._start_consumer()
+        self._segments_task = asyncio.create_task(self._segments_producer_loop())
+
 
     @Manager.event_handler(TurnTTSTextAppendRequested, priority=98)
     async def _handle_turn_tts_append(self, event: TurnTTSTextAppendRequested) -> None:
@@ -205,14 +232,6 @@ class TTSManager(Manager):
         # Reset turn flag; next TurnTTSStartRequested will set it again
         self._is_new_turn_for_tts = False
 
-        if self._incremental_tts_audio_task and not self._incremental_tts_audio_task.done():
-            self._incremental_tts_audio_task.cancel()
-            try:
-                await self._incremental_tts_audio_task
-            except asyncio.CancelledError:
-                pass
-        self._incremental_tts_audio_task = None
-
         tts_model = self.pipeline.get_tts_model()
         abort_fn = getattr(tts_model, "abort_streaming_turn", None)
         if callable(abort_fn):
@@ -221,8 +240,17 @@ class TTSManager(Manager):
             except Exception as e:
                 logger.warning("Failed to abort incremental TTS turn: %s", e)
 
+        if self._incremental_tts_audio_task and not self._incremental_tts_audio_task.done():
+            self._incremental_tts_audio_task.cancel()
+            try:
+                await self._incremental_tts_audio_task
+            except asyncio.CancelledError:
+                pass
+        self._incremental_tts_audio_task = None
+
         # Stop consumer
         await self._stop_consumer()
+        await self._stop_segments_producer()
 
         # Drain queue
         while not self.tts_queue.empty():
@@ -231,6 +259,24 @@ class TTSManager(Manager):
                 self.tts_queue.task_done()
             except asyncio.QueueEmpty:
                 break
+
+    async def _stop_segments_producer(self) -> None:
+        """Stop segment producer task and clear pending text segments."""
+        if self._segments_task and not self._segments_task.done():
+            self._segments_task.cancel()
+            try:
+                await self._segments_task
+            except asyncio.CancelledError:
+                pass
+        self._segments_task = None
+
+        if self._segments_queue:
+            while not self._segments_queue.empty():
+                try:
+                    self._segments_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            self._segments_queue = None
 
     async def _segments_producer_loop(self) -> None:
         segments_queue = self._ensure_segments_queue()
@@ -403,22 +449,16 @@ class TTSManager(Manager):
                 await self.event_bus.publish(LLMFirstSentence(session_id=self.session_id))
             if final:
                 self._last_chunk_sent_for_tts = True
+            # begin_streaming_turn() is now called eagerly in _handle_turn_tts_start,
+            # so _incremental_tts_audio_task should already be set. If for some
+            # reason it isn't (e.g. non-incremental fallback), skip appending.
             if self._incremental_tts_audio_task is None:
-                begin_fn = getattr(tts_model, "begin_streaming_turn", None)
-                if callable(begin_fn):
-                    try:
-                        begin_fn()
-                    except Exception as e:
-                        logger.error(
-                            "Failed to begin incremental TTS turn - session: %s, error: %s",
-                            self.session_id,
-                            e,
-                        )
-                        await self._publish_error("tts_generation_error", str(e))
-                        return
-                    self._incremental_tts_audio_task = asyncio.create_task(
-                        self._pump_incremental_tts_audio(tts_model)
-                    )
+                logger.warning(
+                    "incremental_tts_audio_task is None in _add_text_for_tts; "
+                    "begin_streaming_turn may have failed - session: %s",
+                    self.session_id,
+                )
+                return
             append_fn = getattr(tts_model, "append_streaming_text", None)
             if callable(append_fn):
                 try:
@@ -484,8 +524,25 @@ class TTSManager(Manager):
                 )
 
         try:
+            t0 = asyncio.get_running_loop().time()
+            first_chunk_ms: Optional[float] = None
+            chunk_count = 0
             async for ch in self._synthesize_stream_with_fallback(tts_model, sentence):
+                chunk_count += 1
+                if first_chunk_ms is None:
+                    first_chunk_ms = (asyncio.get_running_loop().time() - t0) * 1000.0
+                    print(
+                        f"[TTS profile] synth TTFC first_chunk_ms={first_chunk_ms:.2f} "
+                        f"sentence_len={len(sentence)} session={self.session_id}",
+                        flush=True,
+                    )
                 await self.tts_queue.put(TTSQueueItem(ch))
+            total_ms = (asyncio.get_running_loop().time() - t0) * 1000.0
+            print(
+                f"[TTS profile] synth DONE total_ms={total_ms:.2f} chunks={chunk_count} "
+                f"sentence_len={len(sentence)} session={self.session_id}",
+                flush=True,
+            )
 
         except asyncio.CancelledError:
             raise
@@ -510,6 +567,9 @@ class TTSManager(Manager):
                 self.session_id,
             )
             await self._publish_error("tts_generation_error", str(e))
+        finally:
+            # Mark incremental stream task as stopped so next turn can re-create it.
+            self._incremental_tts_audio_task = None
 
     async def _synthesize_stream_with_fallback(self, tts_model: Any, text: str):
         """Call streaming TTS API, falling back to sync methods on failure."""

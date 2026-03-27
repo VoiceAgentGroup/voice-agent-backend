@@ -16,7 +16,6 @@
         "params": {
             "base_url": "http://localhost:8077/v1",
             "model": "Qwen/Qwen3-ASR-0.6B",
-            "api_key": "EMPTY",
             "request_timeout": 60.0
         }
     },

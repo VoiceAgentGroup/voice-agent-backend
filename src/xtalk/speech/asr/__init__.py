@@ -95,3 +95,11 @@ try:
     __all__.append("Qwen3ASR")
 except:
     pass
+
+# Voxtral ASR (remote, vLLM Realtime)
+try:
+    from .voxtral_asr import VoxtralASR as VoxtralASR
+
+    __all__.append("VoxtralASR")
+except:
+    pass
