@@ -11,7 +11,7 @@ from ..interfaces import VAD
 
 
 class SileroVAD(VAD):
-    def __init__(self, threshold: float = 0.5) -> None:
+    def __init__(self, threshold: float = 0.4) -> None:
         # load jit model from torch hub
         print("loading SileroVAD model")
         model, _ = torch.hub.load(
