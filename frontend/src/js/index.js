@@ -109,13 +109,14 @@ function createAudioSession(onIncomingJson, opts = false) {
     // TTS stream flags
     let ttsStreamActive = false;
     let ttsStreamFinished = false;
-    let pendingChunkIndex = null;
+    let pendingChunkMeta = null; // { chunkIndex, sampleRate }
 
     // Server PCM sample rate
     const TTS_SAMPLE_RATE = 48000;
 
     // Audio context local sample rate
-    const LOCAL_SAMPLE_RATE = 44100;
+    // Prefer 48 kHz to match most TTS backends and common hardware; fallback to default.
+    const LOCAL_SAMPLE_RATE = 48000;
 
     // VAD fallback threshold (used only as FrameProcessor config; dynamic VAD overrides at runtime)
     const NEGATIVE_SPEECH_THRESHOLD = 0.2;
@@ -131,27 +132,10 @@ function createAudioSession(onIncomingJson, opts = false) {
         }
     }
 
-    // Use a stateless linear resampler per chunk
-    function resampleChunkPCM(src, fromRate, toRate) {
-        if (!src || src.length === 0) return src || new Float32Array(0);
-        if (fromRate === toRate) return src;
-        const outLen = Math.max(1, Math.round(src.length * toRate / fromRate));
-        const out = new Float32Array(outLen);
-        const ratio = fromRate / toRate; // input samples per output sample
-        for (let j = 0; j < outLen; j++) {
-            const pos = j * ratio;
-            const i = Math.floor(pos);
-            const frac = pos - i;
-            const s0 = src[i] ?? 0;
-            const i1 = i + 1 < src.length ? i + 1 : i;
-            const s1 = src[i1] ?? s0;
-            out[j] = s0 + (s1 - s0) * frac;
-        }
-        return out;
-    }
-
-    // Poll timer for "wait for next chunk" when active
-    let playPollTimer = null;
+    // Scheduled playback state (to avoid gaps/clicks between chunks)
+    let nextPlayTime = 0;
+    // Debounce UI "playback finished" notifications (drain events can fire close together)
+    let lastClientPlaybackFinishedTs = 0;
 
     // Unified send helpers
     function sendJson(obj) {
@@ -506,12 +490,12 @@ function createAudioSession(onIncomingJson, opts = false) {
         // ── VAD finite-state machine ──────────────────────────────────────────
         const MIN_SPEECH_FRAMES = Math.ceil(250 / msPerFrame);   // ~8 frames
         const REDEMPTION_FRAMES = Math.ceil(600 / msPerFrame);   // ~19 frames
-        const PRE_PAD_FRAMES    = Math.ceil(150 / msPerFrame);   //  ~5 frames
+        const PRE_PAD_FRAMES = Math.ceil(150 / msPerFrame);   //  ~5 frames
 
-        let vadSpeaking       = false;
-        let speechFrameCount  = 0;
-        let consecutiveNeg    = 0;
-        const framePreBuffer  = []; // pre-speech padding
+        let vadSpeaking = false;
+        let speechFrameCount = 0;
+        let consecutiveNeg = 0;
+        const framePreBuffer = []; // pre-speech padding
 
         async function dynamicVADProcess(frame) {
             // Maintain pre-speech padding buffer (always, regardless of speech state)
@@ -526,9 +510,9 @@ function createAudioSession(onIncomingJson, opts = false) {
 
                 if (isSpeech >= dynPosThreshold) {
                     // Speech onset detected
-                    vadSpeaking      = true;
+                    vadSpeaking = true;
                     speechFrameCount = 1;
-                    consecutiveNeg   = 0;
+                    consecutiveNeg = 0;
 
                     if (!simGen) pauseTTSPlayback();
                     const nowTs = Date.now();
@@ -551,8 +535,8 @@ function createAudioSession(onIncomingJson, opts = false) {
 
                 if (consecutiveNeg >= REDEMPTION_FRAMES) {
                     // Enough consecutive silence → end of speech
-                    vadSpeaking      = false;
-                    consecutiveNeg   = 0;
+                    vadSpeaking = false;
+                    consecutiveNeg = 0;
                     speechFrameCount = 0;
                     onSpeechEnd();
                     return; // do not forward the trailing silence frame
@@ -762,7 +746,7 @@ function createAudioSession(onIncomingJson, opts = false) {
 
         ensureAudioCtx();
 
-        playNextAudio();
+        scheduleQueuedAudio();
     }
 
     function pauseTTSPlayback() {
@@ -784,7 +768,7 @@ function createAudioSession(onIncomingJson, opts = false) {
         if (audioCtx.state === 'suspended') {
             audioCtx.resume().then(() => {
                 if (playingSources.length === 0 && audioQueue.length > 0) {
-                    playNextAudio();
+                    scheduleQueuedAudio();
                 } else if (playingSources.length === 0 && audioQueue.length === 0) {
                     // Queue empty means nothing is left to play, so finish playback
                     // If the stream is already finished or inactive, finish playback
@@ -798,7 +782,7 @@ function createAudioSession(onIncomingJson, opts = false) {
                 }
             }).catch(() => { });
         } else if (playingSources.length === 0 && audioQueue.length > 0) {
-            playNextAudio();
+            scheduleQueuedAudio();
         } else if (playingSources.length === 0 && audioQueue.length === 0) {
             // Queue empty means nothing is left to play, so finish playback
             if (ttsStreamFinished || !ttsStreamActive) {
@@ -813,21 +797,120 @@ function createAudioSession(onIncomingJson, opts = false) {
         // Reset TTS flags and stop timers/sources
         markTTSStreamState('reset');
 
-        if (playPollTimer) {
-            clearTimeout(playPollTimer);
-            playPollTimer = null;
-        }
-
         playingSources.forEach((src) => { try { src.stop(); } catch (_e) { } });
         playingSources.length = 0;
 
         audioQueue.length = 0;
+        nextPlayTime = 0;
 
         if (audioCtx) {
             if (audioCtx.state !== 'suspended') {
                 audioCtx.close();
             }
             audioCtx = null;
+        }
+    }
+
+    function scheduleQueuedAudio() {
+        if (!audioCtx) return;
+        if (audioCtx.state === 'suspended') return;
+        if (ttsStreamFinished) return;
+
+        const minLeadSec = 0.0; // small jitter buffer to reduce gaps
+        const now = audioCtx.currentTime;
+        if (!isFinite(nextPlayTime) || nextPlayTime <= 0) {
+            nextPlayTime = now + minLeadSec;
+        }
+        if (nextPlayTime < now + minLeadSec) {
+            nextPlayTime = now + minLeadSec;
+        }
+
+        while (audioQueue.length > 0) {
+            // Dequeue items shaped as { chunkIndex, sampleRate, audio }
+            const queueItem = audioQueue.shift();
+            const float32 = queueItem.audio;
+            const currentChunkIndex = queueItem.chunkIndex;
+            const chunkSampleRate = queueItem.sampleRate || TTS_SAMPLE_RATE;
+
+            // Feed waveform/analysis callback (silent chain in template)
+            newAudioOutputCallback && newAudioOutputCallback(float32, chunkSampleRate);
+
+            const buffer = audioCtx.createBuffer(1, float32.length, chunkSampleRate);
+            buffer.getChannelData(0).set(float32);
+
+            const src = audioCtx.createBufferSource();
+            src.buffer = buffer;
+            src.connect(audioCtx.destination);
+
+            // Adjust local playback speed (pitch changes with BufferSource playbackRate)
+            let rate = 1.0;
+            try {
+                if (typeof ttsPlaybackRate === 'number' && isFinite(ttsPlaybackRate) && ttsPlaybackRate > 0) {
+                    rate = ttsPlaybackRate;
+                }
+                src.playbackRate.value = rate;
+            } catch (_) { }
+
+            const startAt = Math.max(nextPlayTime, audioCtx.currentTime + minLeadSec);
+            try {
+                src.start(startAt);
+            } catch (_e) {
+                // If scheduling fails, fall back to immediate start
+                try { src.start(); } catch (_e2) { }
+            }
+
+            // Advance timeline by the *effective* duration under playbackRate
+            const effectiveDur = (buffer.duration || 0) / (rate || 1.0);
+            nextPlayTime = startAt + Math.max(0, effectiveDur);
+
+            src.onended = () => {
+                const idx = playingSources.indexOf(src);
+                if (idx !== -1) playingSources.splice(idx, 1);
+
+                // Report chunk_index to backend after playback
+                sendJson({ action: "tts_chunk_played", chunk_index: currentChunkIndex, timestamp: Date.now() });
+
+                if (playingSources.length === 0 && audioQueue.length === 0) {
+                    // UI-only: as soon as local playback drains, notify the state machine so the LED
+                    // turns off immediately. Do NOT send tts_playback_finished to backend unless the
+                    // backend has actually finished the stream (handled below).
+                    const nowMs = Date.now();
+                    if (nowMs - lastClientPlaybackFinishedTs > 50) {
+                        lastClientPlaybackFinishedTs = nowMs;
+                        try {
+                            onIncomingJson({ action: 'client_tts_playback_finished', data: { timestamp: nowMs } });
+                        } catch (_) { }
+                    }
+
+                    // Delayed finish handling for TTS stream
+                    if (pendingTTSStreamFinished) {
+                        pendingTTSStreamFinished = false;
+                        markTTSStreamState('finished');
+                        return;
+                    }
+
+                    // Case A: playback drained and backend already marked finished
+                    if (ttsStreamFinished) {
+                        sendJson({ action: "tts_playback_finished", timestamp: Date.now() });
+                        markTTSStreamState('reset');
+                    }
+                    // Case B: stream no longer active (stop or inactive resume) so fall back to idle
+                    else if (!ttsStreamActive) {
+                        markTTSStreamState('reset');
+                    }
+                }
+            };
+
+            src.onerror = () => {
+                const idx = playingSources.indexOf(src);
+                if (idx !== -1) playingSources.splice(idx, 1);
+                if (playingSources.length === 0 && audioQueue.length > 0) scheduleQueuedAudio();
+            };
+
+            playingSources.push(src);
+            try {
+                onIncomingJson({ action: 'client_tts_playback_started', data: { timestamp: Date.now() } });
+            } catch (_) { }
         }
     }
 
@@ -844,10 +927,14 @@ function createAudioSession(onIncomingJson, opts = false) {
                     // Dedicated handling for TTS chunk metadata using a standalone chunk_index field
                     if (json_data.action === 'tts_chunk_meta') {
                         const meta = json_data.data || {};
-                        if (typeof meta.chunk_index === 'number') {
-                            pendingChunkIndex = meta.chunk_index;
+                        const chunkIndex = (typeof meta.chunk_index === 'number') ? meta.chunk_index : null;
+                        const sampleRate = (typeof meta.sample_rate === 'number' && isFinite(meta.sample_rate) && meta.sample_rate > 0)
+                            ? meta.sample_rate
+                            : null;
+                        if (chunkIndex != null || sampleRate != null) {
+                            pendingChunkMeta = { chunkIndex: chunkIndex ?? 0, sampleRate: sampleRate ?? TTS_SAMPLE_RATE };
                         } else {
-                            pendingChunkIndex = null;
+                            pendingChunkMeta = null;
                         }
                         return;
                     }
@@ -876,9 +963,10 @@ function createAudioSession(onIncomingJson, opts = false) {
             if (!streaming || ttsStreamFinished) return;
 
             // With the standalone field, binary frames hold only PCM while JSON carries chunk_index
-            const chunkIndex = (pendingChunkIndex != null) ? pendingChunkIndex : 0;
+            const chunkIndex = (pendingChunkMeta && typeof pendingChunkMeta.chunkIndex === 'number') ? pendingChunkMeta.chunkIndex : 0;
+            const chunkSampleRate = (pendingChunkMeta && typeof pendingChunkMeta.sampleRate === 'number') ? pendingChunkMeta.sampleRate : TTS_SAMPLE_RATE;
             const audioData = event.data;
-            pendingChunkIndex = null;
+            pendingChunkMeta = null;
 
             const int16 = new Int16Array(audioData);
             if (int16.length === 0) return;
@@ -887,106 +975,12 @@ function createAudioSession(onIncomingJson, opts = false) {
             for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768;
 
             ensureAudioCtx();
-            const targetRate = audioCtx ? audioCtx.sampleRate : LOCAL_SAMPLE_RATE;
-            const resampled = resampleChunkPCM(float32, TTS_SAMPLE_RATE, targetRate);
-
-            // Store chunk_index alongside audio data in the queue
-            audioQueue.push({ chunkIndex, audio: resampled });
+            // Store chunk_index and sample_rate alongside audio data in the queue.
+            // Let WebAudio handle resampling (buffer has its own sampleRate).
+            audioQueue.push({ chunkIndex, sampleRate: chunkSampleRate, audio: float32 });
             enableAllPlayback();
             return;
         }
-    }
-
-    // Serial playback
-    function playNextAudio() {
-        // Do not start when AudioContext is paused
-        if (audioCtx && audioCtx.state === 'suspended') return;
-        // Delayed finish handling for TTS stream
-        if (pendingTTSStreamFinished && playingSources.length === 0 && audioQueue.length === 0) {
-            pendingTTSStreamFinished = false;
-            markTTSStreamState('finished');
-            return;
-        }
-        if (audioQueue.length === 0) {
-            if (ttsStreamFinished) return;
-
-            if (ttsStreamActive) {
-                // Poll until next chunk arrives
-                if (playPollTimer) clearTimeout(playPollTimer);
-                playPollTimer = setTimeout(() => {
-                    playPollTimer = null;
-                    if (audioQueue.length > 0) playNextAudio();
-                }, 100);
-                return;
-            }
-
-            return;
-        }
-
-        if (playingSources.length > 0) {
-            return; // Wait current source end
-        }
-
-        // Dequeue items shaped as { chunkIndex, audio }
-        const queueItem = audioQueue.shift();
-        const float32 = queueItem.audio;
-        const currentChunkIndex = queueItem.chunkIndex;
-
-        newAudioOutputCallback && newAudioOutputCallback(float32, audioCtx ? audioCtx.sampleRate : LOCAL_SAMPLE_RATE);
-        // Use local AudioContext sample rate for playback
-        const buffer = audioCtx.createBuffer(1, float32.length, audioCtx.sampleRate);
-        buffer.getChannelData(0).set(float32);
-
-        const src = audioCtx.createBufferSource();
-        src.buffer = buffer;
-        src.connect(audioCtx.destination);
-        // Adjust local playback speed (affects pitch because BufferSource changes playback rate);
-        // For pitch preservation consider a phase vocoder/WSOLA later; lightweight build only adjusts speed.)
-        try {
-            if (typeof ttsPlaybackRate === 'number' && isFinite(ttsPlaybackRate) && ttsPlaybackRate > 0) {
-                src.playbackRate.value = ttsPlaybackRate;
-            } else {
-                src.playbackRate.value = 1.0;
-            }
-        } catch (_) { }
-
-        src.onended = () => {
-            const idx = playingSources.indexOf(src);
-            if (idx !== -1) playingSources.splice(idx, 1);
-
-            // Report chunk_index to backend after playback
-            sendJson({ action: "tts_chunk_played", chunk_index: currentChunkIndex, timestamp: Date.now() });
-
-            if (playingSources.length === 0) playNextAudio();
-
-            if (playingSources.length === 0 && audioQueue.length === 0) {
-                // Case A: playback drained and backend already marked finished
-                if (ttsStreamFinished) {
-                    sendJson({ action: "tts_playback_finished", timestamp: Date.now() });
-                    // Reset after playback drain
-                    markTTSStreamState('reset');
-                    onIncomingJson({ action: 'client_tts_playback_finished', data: { timestamp: Date.now() } });
-                }
-                // Case B: stream no longer active (stop or inactive resume) so fall back to idle
-                else if (!ttsStreamActive) {
-                    // Reset state and notify the frontend UI to go idle
-                    markTTSStreamState('reset');
-                    onIncomingJson({ action: 'client_tts_playback_finished', data: { timestamp: Date.now() } });
-                }
-            }
-        };
-
-        src.onerror = () => {
-            const idx = playingSources.indexOf(src);
-            if (idx !== -1) playingSources.splice(idx, 1);
-            if (playingSources.length === 0) playNextAudio();
-        };
-
-        playingSources.push(src);
-        src.start();
-        try {
-            onIncomingJson({ action: 'client_tts_playback_started', data: { timestamp: Date.now() } });
-        } catch (_) { }
     }
 
     // Start capture with auto VAD mode (default) or run raw capture in pure front-end mode
@@ -1104,7 +1098,7 @@ function createAudioSession(onIncomingJson, opts = false) {
             case 'idle':
                 ttsStreamActive = false;
                 ttsStreamFinished = false;
-                pendingChunkIndex = null;
+                pendingChunkMeta = null;
                 break;
             default:
                 break;
@@ -1201,6 +1195,10 @@ function createConversation(sim_gen_or_opts = false) {
         streaming: false,
         loading: false,
         streamState: 'idle', // 'idle' | 'listening' | 'processing' | 'speaking'
+        // True only when actual audio playback starts on the client.
+        // This is intentionally decoupled from streamState to avoid being stuck
+        // by backend control signals (e.g., resume_tts) when no audio is playing.
+        ttsPlaybackActive: false,
         currentVoiceName: null,
         currentVoicePath: null,
         currentSessionId: null,
@@ -1381,12 +1379,15 @@ function createConversation(sim_gen_or_opts = false) {
                 break;
             case 'client_tts_playback_started':
                 state.streamState = 'speaking';
+                state.ttsPlaybackActive = true;
                 break;
             case 'client_tts_playback_finished':
                 state.streamState = 'idle';
+                state.ttsPlaybackActive = false;
                 break;
             case 'invalid_asr_result':
                 state.streamState = 'idle';
+                state.ttsPlaybackActive = false;
                 break;
             case 'start_tts':
                 // Only mark the backend TTS stream as active; wait for actual audio playback before switching to speaking.
@@ -1408,6 +1409,7 @@ function createConversation(sim_gen_or_opts = false) {
             }
             case 'stop_tts':
                 audioSession.stopAllPlayback();
+                state.ttsPlaybackActive = false;
                 break;
             case 'resume_tts':
                 removeLastUserMessage();
@@ -1429,6 +1431,7 @@ function createConversation(sim_gen_or_opts = false) {
                 assistantBaseLen = 0;
                 currentAssistantTurnId = 0;
                 currentUserTurnId = 0;
+                state.ttsPlaybackActive = false;
                 break;
             }
             case 'update_resp': {

@@ -3,7 +3,7 @@ Silero VAD wrapper that mimics webrtcvad.Vad API (`is_speech`).
 It keeps an internal VADIterator so it can be called chunk-by-chunk.
 """
 
-from typing import Dict, Tuple
+import threading
 
 import numpy as np
 import torch
@@ -18,6 +18,9 @@ class SileroVAD(VAD):
             repo_or_dir="/root/.cache/torch/hub/snakers4_silero-vad_master", model="silero_vad", trust_repo=True, source="local"
         )
         self._model = model
+        # NOTE: Silero torchscript model keeps internal RNN state and is not thread-safe.
+        # Guard all forward() calls with a lock to prevent concurrent state mutation.
+        self._lock = threading.Lock()
 
         self.threshold = threshold
         self.window_samples = 512
@@ -33,12 +36,13 @@ class SileroVAD(VAD):
         prob: float = 0.0  # probability of the last processed chunk
 
         # Iterate over the waveform using fixed windows
-        for start in range(0, wav.shape[1], num_samples):
-            chunk = wav[:, start : start + num_samples]
-            if chunk.shape[1] < num_samples:
-                break
-            # VADIterator returns speech probability for this chunk
-            prob = float(self._model(chunk.squeeze(0), 16000).item())
+        with self._lock:
+            for start in range(0, wav.shape[1], num_samples):
+                chunk = wav[:, start : start + num_samples]
+                if chunk.shape[1] < num_samples:
+                    break
+                # VADIterator returns speech probability for this chunk
+                prob = float(self._model(chunk.squeeze(0), 16000).item())
 
         # Use the probability of the last full chunk as the speech decision
         return prob >= self.threshold

@@ -257,6 +257,32 @@
             margin-bottom: 12px;
         }
 
+        /* TTS playback LED indicator */
+        .led {
+            width: 10px;
+            height: 10px;
+            border-radius: 999px;
+            display: inline-block;
+            vertical-align: middle;
+            background: #334155; /* slate-700 (off) */
+            box-shadow: 0 0 0 2px rgba(148, 163, 184, 0.15);
+        }
+        .led.on {
+            background: #22c55e; /* green-500 */
+            box-shadow:
+                0 0 0 2px rgba(34, 197, 94, 0.22),
+                0 0 10px rgba(34, 197, 94, 0.45);
+        }
+        .led-label {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            margin-left: 10px;
+            color: #cbd5e1;
+            font-size: 12px;
+            user-select: none;
+        }
+
         .hidden {
             display: none !important;
         }
@@ -300,6 +326,10 @@
                 <div>End to end: <span id="latency-e2e">--</span> ms</div>
                 <div>Speaker: <span id="speaker-id">--</span></div>
                 <span id="streaming-state">--</span>
+                <span class="led-label" title="Turns green when audio playback actually starts">
+                    Playback
+                    <span id="tts-play-led" class="led" aria-label="TTS playback indicator"></span>
+                </span>
             </div>
             <div class="controls">
                 <button id="btn-toggle">Loading</button>
@@ -393,6 +423,7 @@
         const $latTTSSynth = document.getElementById('latency-tts-synth');
         const $latE2E = document.getElementById('latency-e2e');
         const $streamingState = document.getElementById('streaming-state');
+        const $ttsPlayLed = document.getElementById('tts-play-led');
         const $speakerId = document.getElementById('speaker-id');
         const $waveform = document.getElementById('waveform');
         const $waveformCard = document.getElementById('waveform-card');
@@ -961,6 +992,11 @@
             $btnToggle.textContent = state.loading ? 'Loading' : state.streaming ? '🛑 Stop' : '🎙️ Start';
             $streamingState.textContent = state.streamState; // 'idle' | 'listening' | 'processing' | 'speaking'
             if ($speakerId) $speakerId.textContent = state.currentSpeakerId || '--';
+            // Prefer the explicit playback flag; fall back to streamState for back-compat
+            const playbackOn = (typeof state.ttsPlaybackActive === 'boolean')
+                ? state.ttsPlaybackActive
+                : (state.streamState === 'speaking');
+            if ($ttsPlayLed) $ttsPlayLed.classList.toggle('on', playbackOn);
 
             $btnMic.textContent = state.micMuted ? 'Unmute' : 'Mute';
 
